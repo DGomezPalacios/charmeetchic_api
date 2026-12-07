@@ -288,9 +288,10 @@ jobs:
           mvn -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
           -Dsonar.qualitygate.wait=true
 
-  # Job docker-build: construye la imagen Docker, la escanea con Trivy y verifica que el contenedor arranque sano.
+  # Job docker-build: ejecuta las pruebas unitarias DENTRO de un contenedor (etapa "test" del Dockerfile), construye
+  # la imagen Docker, la escanea con Trivy y verifica que el contenedor arranque sano.
   # Solo corre si build-and-test terminó en verde. Esta imagen NO se publica: la publica publish-image (solo en
-  # push), una vez que este job, el escaneo de Trivy incluido, terminó en verde.
+  # push), una vez que este job (pruebas en contenedor y escaneo de Trivy incluidos) terminó en verde.
   docker-build:
     runs-on: ubuntu-latest
     needs: build-and-test
@@ -335,7 +336,26 @@ jobs:
             type=raw,value=${{ github.sha }}
             type=raw,value=ci
 
-      # Construye la imagen y la carga en el Docker del runner (load: true) sin publicarla (push: false).
+      # Pruebas unitarias dentro de un contenedor: construye SOLO la etapa "test" del Dockerfile (equivale a
+      # `docker build --target test .`), que corre `mvn -B test` sobre el mismo JDK, Maven y código de la etapa
+      # build. Si una prueba falla, este step falla, el job termina en rojo y publish-image (needs: docker-build)
+      # no corre: no se publica nada. No se carga ni publica ninguna imagen de esta etapa (sin push ni load: el
+      # resultado queda solo en el cache de BuildKit) y la imagen final no la incluye.
+      # Cache: lee el de la etapa build (scope por defecto, compartido con el step siguiente) y guarda el de la
+      # etapa test en su propio scope, para no pisar el cache de la imagen final. Una capa de test en cache solo
+      # existe si las pruebas pasaron con exactamente el mismo pom.xml y src/.
+      - name: Pruebas unitarias en contenedor (docker build --target test)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          push: false
+          cache-from: |
+            type=gha
+            type=gha,scope=test
+          cache-to: type=gha,mode=max,scope=test
+
+      # Construye la imagen final (sin --target: la última etapa del Dockerfile, que no depende de "test") y la carga en el Docker del runner (load: true) sin publicarla (push: false).
       # Las labels OCI permiten rastrear desde qué commit y repositorio se generó la imagen.
       - name: Construir imagen Docker
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
