@@ -1431,3 +1431,17 @@ En el desarrollo de esta tercera evaluación se utilizaron herramientas de intel
 - Anthropic. (2026). *Claude* (versión consultada en noviembre de 2026) [Modelo de lenguaje de gran tamaño]. https://claude.ai
 - Anthropic. (2026). *Claude Code* (versión consultada en noviembre de 2026) [Herramienta de asistencia de programación con IA]. https://claude.com/claude-code
 - Google. (2026). *Gemini* (versión consultada en noviembre de 2026) [Modelo de lenguaje de gran tamaño]. https://gemini.google.com
+
+---
+
+## Conclusiones (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->
+
+## Reflexión personal (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->
+
+## Declaración de uso de IA (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->
