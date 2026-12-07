@@ -921,8 +921,9 @@ jobs:
   # Solo en push a develop (entorno "staging", overlay dev) o a main (entorno "production", overlay prod); no en
   # PRs ni en tags. Usa GitHub Environments: cada ejecución queda registrada como un deployment del repositorio
   # (pestaña Deployments) y el entorno puede exigir aprobación manual (Settings -> Environments).
-  # Despliega exactamente la imagen que publicó publish-image (descargada por digest, sha256:...) y solo
-  # después de que k8s-validate validó los manifiestos.
+  # Despliega exactamente la imagen que publicó publish-image (descargada de GHCR por digest, sha256:...) y solo
+  # después de que k8s-validate validó los manifiestos. Tras el smoke test corre la suite de ACEPTACIÓN (Newman)
+  # contra la API desplegada: es el gate de producción, porque deploy-aks depende de este job.
   deploy:
     runs-on: ubuntu-latest
     needs: [publish-image, k8s-validate]
@@ -1096,6 +1097,59 @@ jobs:
           echo "Estado del pod smoke-test: ${phase:-desconocido}"
           [ "$phase" = "Succeeded" ]
 
+      # ---------------- Pruebas de aceptación (gate de producción) ----------------
+      # Suite de Newman (tests/acceptance/) contra la API YA DESPLEGADA en el clúster: disponibilidad y versión,
+      # catálogo con datos, búsqueda y filtros de precio, 404, 400, 401 sin token en endpoints protegidos y 401 en
+      # /api/actuator/env. Solo endpoints que no necesitan un token de Firebase, así corre igual en staging y en
+      # production. Si falla una sola aserción, este job falla y deploy-aks (needs: deploy) NO despliega en AKS.
+      # Node con la action oficial (actions/setup-node); Newman 6.2.3 con `npm ci` desde package-lock.json (todo el
+      # árbol de dependencias fijado por integridad sha512, sin scripts de instalación).
+      - name: Configurar Node.js para Newman
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/acceptance/package-lock.json
+
+      - name: Instalar Newman (versión fija, npm ci)
+        working-directory: tests/acceptance
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node_modules/.bin/newman --version
+
+      # kubectl port-forward al Service de la API (puerto 80 -> 18080 del runner), en segundo plano y solo durante
+      # la suite. Espera a que /api/health responda por el túnel antes de empezar y lo cierra al terminar.
+      - name: Pruebas de aceptación (Newman) contra la API desplegada
+        run: |
+          set -uo pipefail
+          kubectl -n "$NAMESPACE" port-forward svc/charmeetchic-api 18080:80 > "$RUNNER_TEMP/port-forward.log" 2>&1 &
+          PF_PID=$!
+          for _ in $(seq 1 30); do
+            curl -fsS --max-time 3 http://localhost:18080/api/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          tests/acceptance/run-acceptance.sh http://localhost:18080 "$APP_VERSION"
+          rc=$?
+          kill "$PF_PID" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Pruebas de aceptación fallidas::La API desplegada en ${ENVIRONMENT} no pasó la suite de aceptación: no se despliega en AKS."
+            cat "$RUNNER_TEMP/port-forward.log" || true
+          fi
+          exit "$rc"
+
+      - name: Publicar resumen de las pruebas de aceptación
+        if: always()
+        run: node tests/acceptance/summary.js tests/acceptance/reports/acceptance.json >> "$GITHUB_STEP_SUMMARY"
+
+      # Reporte JUnit (lo leen herramientas de CI y de reportes) y JSON de Newman (detalle de cada request).
+      - name: Subir reporte de las pruebas de aceptación
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reporte-aceptacion
+          path: tests/acceptance/reports/
+          if-no-files-found: ignore
+
       # Diagnóstico si cualquier paso anterior falló: estado de los pods, describe, eventos y logs de la API.
       - name: Diagnóstico del despliegue (solo si falló)
         if: failure()
@@ -1149,8 +1203,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Job deploy-aks: despliegue REAL en Azure Kubernetes Service (entorno "production"), solo en push a main.
-  # Requisitos (todos en verde): la imagen publicada (publish-image), la auditoría de cumplimiento
-  # (compliance-audit), los manifiestos validados (k8s-validate) y el quality gate de SonarCloud (sonarcloud).
+  # Requisitos (todos en verde): la imagen publicada (publish-image), las PRUEBAS DE ACEPTACIÓN sobre el despliegue
+  # en kind (deploy), la auditoría de cumplimiento (compliance-audit), los manifiestos validados (k8s-validate) y
+  # el quality gate de SonarCloud (sonarcloud).
   # build-and-test va en needs solo para leer sus outputs (cobertura y tests); ya era requisito de los demás.
   # Pasos: kubeconfig desde el secret KUBE_CONFIG_AKS -> la imagen existe en ACR con el digest publicado ->
   # stack de monitoreo con helm upgrade --install (idempotente) -> Secrets generados en el runner -> overlay aks con
@@ -1159,7 +1214,7 @@ jobs:
   # Overlay aks y no prod: prod no cabe en el nodo de 2 vCPU / 8 GB junto al monitoreo (k8s/overlays/aks).
   deploy-aks:
     runs-on: ubuntu-latest
-    needs: [build-and-test, publish-image, compliance-audit, k8s-validate, sonarcloud]
+    needs: [build-and-test, publish-image, deploy, compliance-audit, k8s-validate, sonarcloud]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     timeout-minutes: 45
     # Solo lee el código. La imagen se descarga de Azure Container Registry: el clúster tiene el ACR adjuntado
@@ -1305,7 +1360,7 @@ jobs:
           fi
 
       # Imagen de ACR POR DIGEST (${IMAGE}@${DIGEST}): los nodos de AKS descargan exactamente el artefacto publicado
-      # (el mismo digest que se desplegó en kind desde GHCR), aunque un tag se mueva o se sobrescriba. Sin
+      # (el mismo digest que se probó en kind desde GHCR), aunque un tag se mueva o se sobrescriba. Sin
       # imagePullSecrets: el kubelet se autentica en ACR con la identidad administrada del clúster (--attach-acr).
       # Más el patch de trazabilidad, solo dentro del runner.
       - name: Fijar imagen y trazabilidad con kustomize
@@ -1424,6 +1479,7 @@ jobs:
             echo "| Entorno | \`${ENVIRONMENT}\` (overlay \`k8s/overlays/${OVERLAY}\`, Azure Kubernetes Service) |"
             echo "| Commit | [\`${GITHUB_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) |"
             echo "| Imagen (Azure Container Registry) | \`${IMAGE:-?}@${DIGEST}\` (commit \`${SHA_TAG}\`) |"
+            echo "| Gate previo | Pruebas de aceptación (Newman) aprobadas en el job \`deploy\` |"
             echo "| Versión de la aplicación | \`${APP_VERSION:-?}\` |"
             echo "| Duración del despliegue | ${DEPLOY_DURATION:-?} s (apply → rollout → smoke test) |"
             echo "| Cobertura de líneas / ramas | ${COVERAGE_LINES:-?} % / ${COVERAGE_BRANCHES:-?} % |"

@@ -1,0 +1,1034 @@
+{
+  "info": {
+    "_postman_id": "6b0f3c1e-5a2d-4c8e-9f17-a2c3e4f5a601",
+    "name": "charmeetchic-api - Pruebas de aceptación",
+    "description": "Suite de aceptación del job deploy (CI) antes de producción. Solo endpoints que NO requieren token de Firebase y casos negativos de seguridad. Variables: baseUrl (p. ej. http://localhost:8080) y expectedVersion (versión del pom.xml). Ver tests/acceptance/README.md.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. Disponibilidad",
+      "item": [
+        {
+          "name": "GET /api/health -> UP con la versión desplegada",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "health"
+              ]
+            },
+            "description": "Público. Debe responder status UP y la versión del pom.xml (variable expectedVersion).",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 2 s\", () => pm.expect(pm.response.responseTime).to.be.below(2000));",
+                  "const body = pm.response.json();",
+                  "pm.test(\"status = UP\", () => pm.expect(body.status).to.eql(\"UP\"));",
+                  "pm.test(\"version = la del pom.xml (\" + pm.environment.get(\"expectedVersion\") + \")\", () => {",
+                  "    pm.expect(body.version).to.eql(pm.environment.get(\"expectedVersion\"));",
+                  "});",
+                  "pm.test(\"Identifica el servicio\", () => pm.expect(body.service).to.be.a(\"string\").and.not.empty);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Catálogo público",
+      "item": [
+        {
+          "name": "GET /api/products -> 200 con productos",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products?page=0&size=5",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "0"
+                },
+                {
+                  "key": "size",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Público. El catálogo responde 200 con datos (la API llega a la base y la semilla se cargó).",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Content-Type JSON\", () => pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.include(\"application/json\"));",
+                  "const body = pm.response.json();",
+                  "pm.test(\"La página trae productos\", () => {",
+                  "    pm.expect(body.content).to.be.an(\"array\").that.is.not.empty;",
+                  "    pm.expect(body.content.length).to.be.at.most(5);",
+                  "});",
+                  "pm.test(\"Cada producto tiene id, nombre, SKU y precio > 0\", () => {",
+                  "    body.content.forEach(p => {",
+                  "        pm.expect(p.id).to.be.a(\"number\");",
+                  "        pm.expect(p.name).to.be.a(\"string\").and.not.empty;",
+                  "        pm.expect(p.sku).to.be.a(\"string\").and.not.empty;",
+                  "        pm.expect(Number(p.price)).to.be.above(0);",
+                  "    });",
+                  "});",
+                  "pm.environment.set(\"existingProductId\", body.content[0].id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/{id} -> 200 del producto listado",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/{{existingProductId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "{{existingProductId}}"
+              ]
+            },
+            "description": "Público. Usa el id del primer producto de la consulta anterior.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Devuelve el producto pedido\", () => {",
+                  "    pm.expect(pm.response.json().id).to.eql(Number(pm.environment.get(\"existingProductId\")));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/search?q=perla -> solo coincidencias",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?q=perla",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "perla"
+                }
+              ]
+            },
+            "description": "Público. Búsqueda por texto en nombre y descripción.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "const items = pm.response.json().content;",
+                  "pm.test(\"Encuentra al menos un producto\", () => pm.expect(items).to.be.an(\"array\").that.is.not.empty);",
+                  "pm.test(\"Todos contienen 'perla' en el nombre o la descripción\", () => {",
+                  "    items.forEach(p => {",
+                  "        const text = ((p.name || \"\") + \" \" + (p.description || \"\")).toLowerCase();",
+                  "        pm.expect(text).to.include(\"perla\");",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/search?minPrice&maxPrice -> precios dentro del rango",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?minPrice=10000&maxPrice=20000&size=50",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "minPrice",
+                  "value": "10000"
+                },
+                {
+                  "key": "maxPrice",
+                  "value": "20000"
+                },
+                {
+                  "key": "size",
+                  "value": "50"
+                }
+              ]
+            },
+            "description": "Público. Filtro de precio mínimo y máximo.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "const items = pm.response.json().content;",
+                  "pm.test(\"Encuentra productos en el rango\", () => pm.expect(items).to.be.an(\"array\").that.is.not.empty);",
+                  "pm.test(\"Todos los precios están entre 10.000 y 20.000\", () => {",
+                  "    items.forEach(p => pm.expect(Number(p.price)).to.be.within(10000, 20000));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/search?q&maxPrice -> filtros combinados",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?q=aretes&maxPrice=15000",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "aretes"
+                },
+                {
+                  "key": "maxPrice",
+                  "value": "15000"
+                }
+              ]
+            },
+            "description": "Público. Texto y precio a la vez: ningún resultado puede violar alguno de los dos filtros.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "const items = pm.response.json().content;",
+                  "pm.test(\"Todos cumplen ambos filtros (texto y precio <= 15.000)\", () => {",
+                  "    items.forEach(p => {",
+                  "        const text = ((p.name || \"\") + \" \" + (p.description || \"\")).toLowerCase();",
+                  "        pm.expect(text).to.include(\"aretes\");",
+                  "        pm.expect(Number(p.price)).to.be.at.most(15000);",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/categories -> 200 con categorías",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/categories",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "categories"
+              ]
+            },
+            "description": "Público.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Lista de categorías no vacía\", () => pm.expect(pm.response.json()).to.be.an(\"array\").that.is.not.empty);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Errores de cliente (404 y 400)",
+      "item": [
+        {
+          "name": "GET /api/products/999999999 -> 404",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/999999999",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "999999999"
+              ]
+            },
+            "description": "Recurso inexistente: 404 con el formato de error de la API, no un 500 ni un 200 vacío.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 404\", () => pm.response.to.have.status(404));",
+                  "pm.test(\"Error con formato ApiError\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(404);",
+                  "    pm.expect(body.message).to.be.a(\"string\").and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/categories/999999999 -> 404",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/categories/999999999",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "categories",
+                "999999999"
+              ]
+            },
+            "description": "Categoría inexistente.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 404\", () => pm.response.to.have.status(404));",
+                  "pm.test(\"Error con formato ApiError\", () => pm.expect(pm.response.json().status).to.eql(404));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/abc -> 400 (id no numérico)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/abc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "abc"
+              ]
+            },
+            "description": "Parámetro de ruta con tipo inválido.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"Error con formato ApiError\", () => pm.expect(pm.response.json().status).to.eql(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/search?minPrice>maxPrice -> 400",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?minPrice=20000&maxPrice=1000",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "minPrice",
+                  "value": "20000"
+                },
+                {
+                  "key": "maxPrice",
+                  "value": "1000"
+                }
+              ]
+            },
+            "description": "Rango de precios inválido (mínimo mayor que máximo).",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"Explica el error\", () => pm.expect(pm.response.json().message).to.be.a(\"string\").and.not.empty);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/search?minPrice=abc -> 400",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?minPrice=abc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "minPrice",
+                  "value": "abc"
+                }
+              ]
+            },
+            "description": "Parámetro de consulta con tipo inválido.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 400\", () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Seguridad: endpoints protegidos sin token -> 401",
+      "item": [
+        {
+          "name": "GET /api/profile sin token -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/profile",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "profile"
+              ]
+            },
+            "description": "Perfil: requiere usuario autenticado.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/orders sin token -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/orders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "orders"
+              ]
+            },
+            "description": "Órdenes: rol USER.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/products/low-stock sin token -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/low-stock",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "low-stock"
+              ]
+            },
+            "description": "Stock bajo: rol ADMIN aunque el resto de GET /products sea público.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /api/products sin token -> 401",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products"
+              ]
+            },
+            "description": "Crear producto: rol ADMIN. El cuerpo es válido, así que solo la falta de token explica el rechazo.",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"Producto de aceptaci\\u00f3n\", \"price\": 1000, \"cost\": 500, \"sku\": \"ACC-TEST-001\", \"stock\": 1, \"categoryId\": 1}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "DELETE /api/products/{id} sin token -> 401",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/products/{{existingProductId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "products",
+                "{{existingProductId}}"
+              ]
+            },
+            "description": "Borrar producto: rol ADMIN.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/reports/sales-audit sin token -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/reports/sales-audit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "reports",
+                "sales-audit"
+              ]
+            },
+            "description": "Reportes: rol ADMIN.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/profile con token inválido -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer token-invalido-de-aceptacion"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/profile",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "profile"
+              ]
+            },
+            "description": "Un Bearer que no es un JWT válido se rechaza igual que la ausencia de token.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. Seguridad: Actuator",
+      "item": [
+        {
+          "name": "GET /api/actuator/env -> 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/actuator/env",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "actuator",
+                "env"
+              ]
+            },
+            "description": "Actuator expone solo health y prometheus sin token; /actuator/env (variables de entorno, credenciales) responde 401.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde 401 Unauthorized\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"Pide un Bearer token (WWW-Authenticate: Bearer)\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"WWW-Authenticate\") || \"\").to.match(/^Bearer/);",
+                  "});",
+                  "pm.test(\"Error con formato ApiError y sin datos del recurso\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql(401);",
+                  "    pm.expect(body).to.not.have.property(\"content\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/actuator/health -> sin detalles internos",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/actuator/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "actuator",
+                "health"
+              ]
+            },
+            "description": "Público para las probes y el monitoreo, pero sin detalles (show-details: never). En Kubernetes responde 200 UP; en local sin RabbitMQ puede responder 503.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Responde sin token (200 UP o 503 DOWN, nunca 401)\", () => pm.expect(pm.response.code).to.be.oneOf([200, 503]));",
+                  "pm.test(\"Solo informa el estado, sin componentes internos (show-details: never)\", () => {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.be.oneOf([\"UP\", \"DOWN\"]);",
+                  "    pm.expect(body).to.not.have.property(\"components\");",
+                  "    pm.expect(body).to.not.have.property(\"details\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080"
+    },
+    {
+      "key": "expectedVersion",
+      "value": "0.0.1-SNAPSHOT"
+    }
+  ]
+}
