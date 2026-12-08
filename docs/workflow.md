@@ -269,8 +269,8 @@ Detalle de los manifiestos en [kubernetes.md](kubernetes.md).
    archivo o la base es inválida.
 4. **Validar manifiestos** (`kubeconform -strict -summary -kubernetes-version 1.35.8`): valida cada recurso contra el
    esquema oficial de Kubernetes 1.35.8 (la versión del clúster kind). `-strict` rechaza campos inexistentes (por
-   ejemplo, una probe mal escrita) que `kubectl apply` ignoraría en silencio. También valida el Secret de ejemplo y
-   el pod del smoke test de `deploy`.
+   ejemplo, una probe mal escrita) que `kubectl apply` ignoraría en silencio. También valida el Secret de ejemplo,
+   el pod del smoke test de `deploy` y el Job generador de carga de la demo de alertas (`k8s/demo/`).
 
 Job `publish-image` (`needs: [build-and-test, docker-build]`; solo en push a `develop`, `main` o un tag):
 
@@ -355,6 +355,9 @@ Job `compliance-audit` (`needs: build-and-test`; en PRs y pushes; check requerid
 Job `deploy-aks` (`needs: [build-and-test, publish-image, deploy, compliance-audit, k8s-validate, sonarcloud]`; solo
 en push a `main`, y solo si las pruebas de aceptación de `deploy` pasaron; GitHub Environment `production`). Detalle en [observabilidad.md](observabilidad.md#puesta-en-marcha-en-aks).
 
+0. **Verificar los secrets del correo de alertas** (`SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_EMAIL_TO` del
+   environment `production`): si falta alguno, el job falla antes de tocar el clúster, con el nombre del que falta y
+   sin mostrar ningún valor.
 1. **Instalar kubectl, kustomize y helm** en versiones fijas, verificadas por SHA-256.
 2. **Acceso al clúster**: el secret `KUBE_CONFIG_AKS` (base64 del kubeconfig) se decodifica a un archivo con permisos
    600 en `RUNNER_TEMP`; nunca se imprime. Si falta, el job falla con un mensaje que explica cómo cargarlo.
@@ -363,7 +366,12 @@ en push a `main`, y solo si las pruebas de aceptación de `deploy` pasaron; GitH
    `ImagePullBackOff`).
 3. **Stack de monitoreo** con `helm upgrade --install` (idempotente) de kube-prometheus-stack, Loki, Alloy y
    Pushgateway, y `kubectl apply -k k8s/observability`. El Secret `grafana-admin` se genera en el runner solo si no
-   existe.
+   existe. **Correo de Alertmanager**: el Secret `alertmanager-smtp` se crea o actualiza en cada despliegue
+   (`kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -`) y Alertmanager lee la contraseña con
+   `smtp_auth_password_file`; el usuario, remitente y destinatario van en un values temporal
+   (`scripts/ci/alertmanager-smtp-values.sh`, permisos 600) que se pasa al `helm upgrade` de kube-prometheus-stack y se
+   borra al terminar el paso. Ningún dato del correo queda en el repositorio ni en el log. Detalle en
+   [observabilidad.md](observabilidad.md#demo-de-alertas-por-correo).
 4. **Secret de PostgreSQL** generado en el runner solo si no existe (PostgreSQL fija la contraseña en el primer
    arranque; una nueva en cada despliegue dejaría a la API sin acceso).
 5. **Fijar imagen y trazabilidad** en el overlay `aks`: la imagen de **ACR por digest**

@@ -455,6 +455,7 @@ charmeetchic_api/
 ├── k8s/                              Manifiestos de Kubernetes (Kustomize)
 │   ├── kind-config.yaml              Clúster kind: 1 control-plane + 2 workers (Kubernetes 1.35.8); local y job deploy
 │   ├── ci/smoke-test-pod.yaml        Pod con curl del smoke test del job deploy (/api/health y /api/products)
+│   ├── demo/generador-carga-job.yaml Job de carga de la demo de alertas (scripts/demo/generar-carga.sh)
 │   ├── base/                         Recursos comunes: Namespace, ConfigMap, Deployment, Service, HPA y PDB de la API;
 │   │                                 StatefulSet, Service headless y NetworkPolicy de PostgreSQL; Secret de EJEMPLO
 │   ├── observability/                Stack de monitoreo para AKS: values de Helm (versiones fijas en versions.env),
@@ -466,6 +467,9 @@ charmeetchic_api/
 ├── scripts/
 │   ├── ci/push-deploy-metrics.sh     Publica las métricas del despliegue en el Pushgateway (job deploy-aks, por port-forward)
 │   ├── ci/replicate-image.sh         Copia la imagen de GHCR a Docker Hub y ACR por digest, sin rebuild (job publish-image)
+│   ├── ci/alertmanager-smtp-values.sh Values temporal del correo de Alertmanager, desde secrets (job deploy-aks)
+│   ├── demo/                         Demo de alertas por correo en AKS: generar-carga.sh, simular-caida.sh y
+│   │                                 estado-alertas.sh (ver docs/observabilidad.md)
 │   └── firebase/                     Script Node.js de alta de administradores (addAdmin.js: claim ADMIN en
 │                                     Firebase). No lo usa la API ni entra en la imagen; Dependabot (npm) lo mantiene
 ├── src/
