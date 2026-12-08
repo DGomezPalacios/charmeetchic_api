@@ -76,6 +76,22 @@ spec:
 
     - name: charmeetchic-api.recursos
       rules:
+        # CPU de un pod de la API sobre el 80 % de su REQUEST durante 2 minutos. El HPA escala al 70 % del request
+        # (promedio de las réplicas): si un pod sigue sobre el 80 %, el HPA no alcanzó a absorber la carga o ya
+        # llegó a su máximo de réplicas. Se mide contra el request (lo reservado y la base del HPA), no el límite.
+        - alert: CharmeetchicPodCpuAlta
+          expr: |
+            sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{namespace="charmeetchic", container="api"}[2m]))
+            /
+            sum by (namespace, pod) (kube_pod_container_resource_requests{namespace="charmeetchic", container="api", resource="cpu"})
+            > 0.8
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.pod }} usa más del 80 % de su request de CPU"
+            description: "Uso = {{ $value | humanizePercentage }} del request de CPU hace 2 minutos. Revisar si el HPA escaló (kubectl -n charmeetchic get hpa) o si llegó a su máximo de réplicas; si la carga es sostenida, subir maxReplicas o el request."
+            runbook_url: "https://github.com/DGomezPalacios/charmeetchic_api/blob/develop/docs/observabilidad.md#alertas"
         # Memoria de un contenedor sobre el 90 % de su límite: cerca de un OOMKilled.
         - alert: CharmeetchicPodMemoriaCercaDelLimite
           expr: |

@@ -38,7 +38,7 @@ flowchart LR
         end
         subgraph NSMON["namespace monitoring"]
             PROM["Prometheus<br/>(ServiceMonitor + PrometheusRule)"]
-            AM["Alertmanager"]
+            AM["Alertmanager<br/>correo SMTP (Gmail)"]
             LOKI[("Loki<br/>monolítico, disco local")]
             ALLOY["Grafana Alloy"]
             PGW["Pushgateway<br/>(ClusterIP)"]
@@ -56,6 +56,7 @@ flowchart LR
     PROM -->|scrape| PGW
     PROM -->|scrape| KSM
     PROM -->|alertas| AM
+    AM -->|"correo [FIRING] / [RESOLVED]<br/>smtp.gmail.com:587 (STARTTLS)"| MAIL(["Bandeja de entrada"])
     ALLOY -->|"lee logs por la API de K8s"| API
     ALLOY -->|push| LOKI
     PROM --> GRAF
@@ -130,7 +131,8 @@ habría necesitado 2 vCPU solo para la API y PostgreSQL. El uso real es mucho me
 | ¿La API responde rápido? | p50 / p95 con `histogram_quantile` sobre `http_server_requests_seconds_bucket` (todas las réplicas) | `CharmeetchicApiLatenciaP95Alta`: p95 > 300 ms por 10 min (warning) | Escalar (subir `maxReplicas` o requests de CPU), revisar consultas a PostgreSQL |
 | ¿Un pod se está quedando sin memoria? | `container_memory_working_set_bytes` / `kube_pod_container_resource_limits{resource="memory"}` | `CharmeetchicPodMemoriaCercaDelLimite`: > 90 % por 5 min (warning) | Subir el límite (y `MaxRAMPercentage`) o investigar una fuga antes del OOMKilled |
 | ¿Los pods se reinician? | `increase(kube_pod_container_status_restarts_total[15m])` (kube-state-metrics) | `CharmeetchicPodReiniciando`: > 2 en 15 min (warning) | `kubectl describe pod` (OOMKilled, liveness, CrashLoopBackOff) y logs del contenedor anterior |
-| ¿Cuánta CPU usa cada pod frente a su límite? | `rate(container_cpu_usage_seconds_total[5m])` (cAdvisor) | Sin alerta; el HPA escala al 70 % del request | Ajustar requests (base del HPA) y límites |
+| ¿Cuánta CPU usa cada pod frente a su límite? | `rate(container_cpu_usage_seconds_total[5m])` (cAdvisor) | Sin alerta (panel con el límite) | Ajustar límites |
+| ¿Un pod de la API está saturado respecto de lo que reservó? | `rate(container_cpu_usage_seconds_total{container="api"}[2m])` / `kube_pod_container_resource_requests{resource="cpu"}` (cAdvisor + kube-state-metrics) | `CharmeetchicPodCpuAlta`: > 80 % del request por 2 min (warning). El HPA escala al 70 % del promedio | Si el HPA ya está en su máximo: subir `maxReplicas` o el request de CPU; si no escaló, revisar metrics-server y el HPA |
 | ¿Qué errores tuvo la API recién? | Logs `{namespace="charmeetchic", container="api"} \| json \| log_level="ERROR"` (Loki) | Panel de logs | Diagnóstico con el `traceId` de la petición que falló |
 | ¿Cuánto tarda un despliegue? | `charmeetchic_deploy_duration_seconds{environment}` (Pushgateway) | Panel: verde < 5 min, naranja < 10 min, rojo después | Si crece, revisar arranque de Spring, probes o tamaño de la imagen |
 | ¿Con qué calidad se desplegó? | `charmeetchic_coverage_lines_percent`, `charmeetchic_coverage_branches_percent`, `charmeetchic_tests_total` (Pushgateway) | Umbrales del `pom.xml` (93 % líneas, 82 % ramas): bajo eso el pipeline ni siquiera despliega | Ver la tendencia de calidad por despliegue y justificar nuevos tests |
@@ -143,7 +145,9 @@ habría necesitado 2 vCPU solo para la API y PostgreSQL. El uso real es mucho me
 provisionado por un ConfigMap con la label `grafana_dashboard: "1"` (el sidecar de Grafana lo carga solo):
 
 1. **Disponibilidad**: réplicas UP, réplicas disponibles/deseadas, disponibilidad de 24 h y reinicios.
-2. **Recursos por pod**: CPU y memoria de cada pod con su límite como línea punteada.
+2. **Recursos por pod**: CPU y memoria de cada pod con su límite como línea punteada; **CPU de la API como % del
+   request** con las líneas del HPA (70 %) y de la alerta `CharmeetchicPodCpuAlta` (80 %); y **réplicas del HPA**
+   (actuales, deseadas y máximo).
 3. **Tráfico, errores y latencia**: req/s por endpoint, 5xx y 4xx (y % de 5xx), p50/p95 con el umbral de 300 ms.
 4. **Logs**: logs de error recientes de la API (Loki).
 5. **Pipeline**: duración del último despliegue por entorno, cobertura de líneas y ramas, tests, hora del último
@@ -154,8 +158,16 @@ provisionado por un ConfigMap con la label `grafana_dashboard: "1"` (el sidecar 
 Definidas en [`k8s/observability/api-prometheusrule.yaml`](../k8s/observability/api-prometheusrule.yaml) (las de la
 tabla de arriba), además de las reglas por defecto de kube-prometheus-stack para nodos y Kubernetes (las del plano de
 control administrado de AKS se desactivan porque no son accesibles). Se ven en Prometheus (*Alerts*) y en
-Alertmanager. No hay un receptor configurado (correo/Slack) porque sería un secreto adicional; se agregaría en
-`alertmanager.config` con la credencial desde un Secret.
+Alertmanager, y **se notifican por correo** (detalle y demo en [Demo de alertas por correo](#demo-de-alertas-por-correo)).
+
+| Ruta de Alertmanager | Alertas | Receptor |
+|---|---|---|
+| `alertname =~ "Watchdog\|InfoInhibitor"` | Watchdog (siempre activa, prueba que el pipeline de alertas funciona) e InfoInhibitor | `null` (no notifica) |
+| `namespace = "charmeetchic"` y `severity =~ "warning\|critical"` | Las de la API (tabla de arriba) y las de Kubernetes sobre ese namespace (p. ej. `KubeHpaMaxedOut`) | `email`, con `send_resolved: true` |
+| Resto | Alertas de otros namespaces (nodo, monitoring, kube-system) | `null` (se ven en Alertmanager, sin correo) |
+
+Agrupación por `alertname` (un correo por alerta con todos sus pods): `group_wait` 30 s, `group_interval` 2 min y
+`repeat_interval` 4 h. Una critical inhibe la warning de la misma alerta y namespace (reglas del chart).
 
 ---
 
@@ -335,12 +347,15 @@ despliegue sale de un commit nuevo, ya con la promoción inmutable.
    ```bash
    az acr create --resource-group rg-charmeetchic --name <acr> --sku Basic
    az aks update --resource-group rg-charmeetchic --name aks-charmeetchic --attach-acr <acr>
-   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD: token o service principal con AcrPush
+   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD (de un token o service principal con AcrPush)
    ```
 
    Docker Hub usa `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN` (access token con permiso *Read & Write*).
 4. **Push a `main`** (merge de una release): `deploy-aks` instala o actualiza el stack, despliega la API y publica las
    métricas. Todo es idempotente: volver a correrlo no duplica nada y conserva las contraseñas ya generadas.
+5. **Correo de las alertas**: secrets `SMTP_USERNAME`, `SMTP_PASSWORD` y `ALERT_EMAIL_TO` en el environment
+   `production` (ver [Demo de alertas por correo](#demo-de-alertas-por-correo)). Sin ellos, `deploy-aks` falla al
+   inicio.
 
 ### Instalación manual (misma secuencia que el job)
 
@@ -349,8 +364,14 @@ despliegue sale de un commit nuevo, ya con la promoción inmutable.
 kubectl apply -f k8s/observability/namespace.yaml
 kubectl -n monitoring create secret generic grafana-admin \
   --from-literal=admin-user=admin --from-literal=admin-password="$(openssl rand -base64 24)"
+# Correo de Alertmanager: variables SMTP_USERNAME, SMTP_PASSWORD y ALERT_EMAIL_TO exportadas en la terminal
+kubectl -n monitoring create secret generic alertmanager-smtp --from-literal=smtp-password="$SMTP_PASSWORD" \
+  --dry-run=client -o yaml | kubectl apply -f -
+scripts/ci/alertmanager-smtp-values.sh /tmp/alertmanager-smtp.json
 helm upgrade --install kps kube-prometheus-stack --repo https://prometheus-community.github.io/helm-charts \
-  --version "$KPS_CHART_VERSION" -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml --wait
+  --version "$KPS_CHART_VERSION" -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml \
+  -f /tmp/alertmanager-smtp.json --wait
+rm -f /tmp/alertmanager-smtp.json
 helm upgrade --install loki loki --repo https://grafana.github.io/helm-charts \
   --version "$LOKI_CHART_VERSION" -n monitoring -f k8s/observability/loki-values.yaml --wait
 helm upgrade --install alloy alloy --repo https://grafana.github.io/helm-charts \
@@ -359,6 +380,99 @@ helm upgrade --install pushgateway prometheus-pushgateway --repo https://prometh
   --version "$PUSHGATEWAY_CHART_VERSION" -n monitoring -f k8s/observability/pushgateway-values.yaml --wait
 kubectl apply -k k8s/observability          # ServiceMonitor, PrometheusRule y dashboard (necesitan las CRDs)
 ```
+
+---
+
+## Demo de alertas por correo
+
+Recorrido para el video del examen: **eventos generados → alertas disparadas → correos enviados**. Equivale en AWS a
+**CloudWatch Alarms + SNS (suscripción email)**; aquí es **Prometheus (reglas) + Alertmanager (receptor email)**.
+
+| AWS | Este proyecto |
+|---|---|
+| Métrica de CloudWatch (CPUUtilization, HealthyHostCount) | Métrica de Prometheus (cAdvisor, kube-state-metrics, Micrometer) |
+| CloudWatch Alarm (umbral + períodos de evaluación) | Regla de `PrometheusRule` (`expr` + `for:`) |
+| Estados `ALARM` / `OK` | `firing` / `resolved` (con `pending` mientras corre el `for:`) |
+| Tópico SNS con suscripción email | Alertmanager: ruta + receptor `email` (SMTP de Gmail), `send_resolved: true` |
+| Credenciales en Secrets Manager / IAM | Secrets `SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_EMAIL_TO` del environment `production` → Secret `alertmanager-smtp` |
+
+### Cómo se configura el correo (sin datos personales en el repositorio)
+
+- **Values** ([`kube-prometheus-stack-values.yaml`](../k8s/observability/kube-prometheus-stack-values.yaml)): servidor
+  `smtp.gmail.com:587` con STARTTLS (`smtp_require_tls: true`), rutas, receptor `email` con `send_resolved: true` y
+  las plantillas del correo (asunto `[FIRING]`/`[RESOLVED]` con alerta y severidad; cuerpo con summary, description,
+  namespace, pod y hora de inicio en UTC). **No** contiene correo, usuario ni contraseña.
+- **Contraseña**: el job `deploy-aks` crea o actualiza el Secret `alertmanager-smtp` en `monitoring`
+  (`kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -`) desde `SMTP_PASSWORD`. Alertmanager lo
+  monta (`alertmanagerSpec.secrets`) y lo lee con `smtp_auth_password_file`: la contraseña no entra a la
+  configuración. Es una **contraseña de aplicación** de Google (requiere verificación en dos pasos), no la de la cuenta.
+- **Usuario, remitente y destinatario**: [`scripts/ci/alertmanager-smtp-values.sh`](../scripts/ci/alertmanager-smtp-values.sh)
+  genera en el runner un values temporal (JSON, permisos 600) con `smtp_auth_username` y las plantillas
+  `charmeetchic.email.from` / `charmeetchic.email.to`; se pasa como segundo `-f` al `helm upgrade` y se borra al
+  terminar el paso. Valida que sean direcciones de correo y nunca las imprime.
+- **Si falta un secret**, `deploy-aks` falla en su primer paso (*Verificar los secrets del correo de alertas*) con
+  el nombre del que falta, antes de tocar el clúster.
+- **Red**: ninguna `NetworkPolicy` restringe la salida del namespace `monitoring` (la única del proyecto limita el
+  ingreso a PostgreSQL en `charmeetchic`), así que Alertmanager llega a `smtp.gmail.com:587` y al DNS sin reglas
+  nuevas. Si se agregara una política de egreso en `monitoring`, habría que permitir TCP 587 y DNS (UDP/TCP 53).
+
+Cargar los secrets (una vez):
+
+```bash
+gh secret set SMTP_USERNAME  --env production   # cuenta de Gmail que envía
+gh secret set SMTP_PASSWORD  --env production   # contraseña de aplicación de Google (16 caracteres)
+gh secret set ALERT_EMAIL_TO --env production   # destinatario (varios: separados por coma)
+```
+
+### Scripts ([`scripts/demo/`](../scripts/demo/))
+
+Bash con `set -euo pipefail`; funcionan en Git Bash de Windows con `kubectl` apuntando a AKS
+(`az aks get-credentials ...`). No necesitan `jq` ni port-forward: consultan Prometheus por el proxy del API server
+(`kubectl get --raw`) y Alertmanager con el `amtool` de su propia imagen (`kubectl exec`).
+
+| Script | Qué hace |
+|---|---|
+| `generar-carga.sh [minutos] [concurrencia]` | Aplica el Job [`k8s/demo/generador-carga-job.yaml`](../k8s/demo/generador-carga-job.yaml) (curl fijado por digest, Pod Security *restricted*, auditado por conftest y kubeconform) que golpea `/api/products`, `/api/products/search` y `/api/health` por el Service durante N minutos (6 por defecto, 20 requests en paralelo). Muestra sus logs y lo borra al terminar o con Ctrl+C (además `ttlSecondsAfterFinished: 300`). |
+| `simular-caida.sh` | Escala la API a 0 réplicas y espera (máx. 7 min) a que `CharmeetchicApiSinReplicas` esté activa en Alertmanager, mostrando el estado en Prometheus cada 15 s. |
+| `simular-caida.sh --restaurar` | Vuelve a 2 réplicas, espera el rollout y que la alerta se resuelva. |
+| `estado-alertas.sh [--seguir]` | Alertas de la API en Prometheus (pending/firing), alertas activas en Alertmanager, HPA, pods y `kubectl top`. |
+
+### Guion y tiempos esperados
+
+Tiempos desde la acción; dependen de la evaluación de reglas (cada 30 s), del `for:` de cada alerta y de
+`group_wait` (30 s) / `group_interval` (2 min) de Alertmanager.
+
+| Paso | Comando | Evento | Correo esperado |
+|---|---|---|---|
+| 0 | `scripts/demo/estado-alertas.sh` | Línea base: sin alertas de la API, HPA en 2 réplicas | — |
+| 1 | `scripts/demo/generar-carga.sh 6` | CPU de los pods > 70 % del request: el HPA sube a 3 réplicas (~30-60 s). `CharmeetchicPodCpuAlta` pasa a *pending* (~1 min) y a *firing* (~3 min) | **[FIRING] CharmeetchicPodCpuAlta - severidad warning** a los ~3-4 min |
+| 2 | (fin de la carga, minuto 6) | La CPU baja en ~2 min; el HPA vuelve a 2 réplicas en ~5 min (ventana de estabilización) | **[RESOLVED] CharmeetchicPodCpuAlta** ~2-4 min después del fin |
+| 3 | `scripts/demo/simular-caida.sh` | 0 réplicas: sin pods ni targets. `CharmeetchicApiSinReplicas` *pending* (~30-60 s) y *firing* (~1,5-2 min) | **[FIRING] CharmeetchicApiSinReplicas - severidad critical** a los ~2-3 min |
+| 4 | `scripts/demo/simular-caida.sh --restaurar` | 2 réplicas Ready (~1-2 min); la alerta se resuelve | **[RESOLVED] CharmeetchicApiSinReplicas** ~3-4 min después |
+
+`CharmeetchicApiTargetDown` se dispara cuando un pod existe pero no responde (`up == 0`); al escalar a 0 no queda
+target, así que en el paso 3 lo esperable es solo `CharmeetchicApiSinReplicas`. Si la carga dura más de 15 min con el
+HPA en su máximo, también llega `KubeHpaMaxedOut` (regla del chart, warning).
+
+### Dónde verlo durante el video
+
+```bash
+kubectl -n charmeetchic get hpa charmeetchic-api -w          # el HPA escalando
+kubectl -n monitoring port-forward svc/kps-grafana 3000:80    # Grafana
+kubectl -n monitoring port-forward svc/kps-prometheus 9090:9090
+kubectl -n monitoring port-forward svc/kps-alertmanager 9093:9093
+```
+
+- **Grafana** (`http://localhost:3000`): dashboard *Charme et Chic - API y pipeline* → paneles *CPU de la API: % del
+  request* (cruza las líneas de 70 % y 80 %), *HPA: réplicas* y *Réplicas UP* (cae a 0 en el paso 3). También
+  *Alerting → Alert rules* muestra las reglas de Prometheus con su estado.
+- **Prometheus** (`http://localhost:9090/alerts`): cada regla en *Inactive → Pending → Firing*.
+- **Alertmanager** (`http://localhost:9093`): la alerta agrupada, con el receptor `email`; *Status* muestra la
+  configuración cargada (sin la contraseña, que está en el archivo del Secret).
+- **Correo**: asunto `[FIRING] <alerta> - severidad <nivel> - Charme et Chic API` y luego `[RESOLVED] ...`.
+
+Si un correo no llega: `kubectl -n monitoring logs alertmanager-kps-alertmanager-0 -c alertmanager | grep -i notify`
+(errores de autenticación SMTP o de plantilla) y revisar que los tres secrets estén cargados en `production`.
 
 ---
 
