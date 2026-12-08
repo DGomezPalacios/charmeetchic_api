@@ -347,7 +347,7 @@ despliegue sale de un commit nuevo, ya con la promoción inmutable.
    ```bash
    az acr create --resource-group rg-charmeetchic --name <acr> --sku Basic
    az aks update --resource-group rg-charmeetchic --name aks-charmeetchic --attach-acr <acr>
-   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD: token o service principal con AcrPush
+   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD (de un token o service principal con AcrPush)
    ```
 
    Docker Hub usa `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN` (access token con permiso *Read & Write*).

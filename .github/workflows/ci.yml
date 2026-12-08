@@ -1250,7 +1250,8 @@ jobs:
 
       # Correo de las alertas (Alertmanager -> SMTP de Gmail): los tres datos vienen de secrets del environment
       # production y NUNCA del repositorio. Se comprueban al inicio, antes de tocar el clúster: si falta alguno, el
-      # job falla aquí con un mensaje que dice cuál cargar (sin mostrar ningún valor).
+      # job falla aquí con un mensaje que dice cuál cargar (sin mostrar ningún valor). Qué va en cada uno está en
+      # docs/observabilidad.md; el mensaje no lo repite para no escribir "NOMBRE = valor" junto a una contraseña.
       - name: Verificar los secrets del correo de alertas
         env:
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
@@ -1262,7 +1263,7 @@ jobs:
             [ -n "${!s}" ] || missing="${missing} ${s}"
           done
           if [ -n "$missing" ]; then
-            echo "::error title=Faltan secrets del correo de alertas::Carga en Settings -> Environments -> production:${missing} (SMTP_USERNAME = cuenta de Gmail que envía, SMTP_PASSWORD = contraseña de aplicación de Google, ALERT_EMAIL_TO = destinatario). Ver docs/observabilidad.md (Demo de alertas por correo)."
+            echo "::error title=Faltan secrets del correo de alertas::Faltan estos secrets en Settings -> Environments -> production:${missing}. Ver docs/observabilidad.md, sección Demo de alertas por correo."
             exit 1
           fi
           echo "Secrets del correo de alertas presentes."
