@@ -82,14 +82,38 @@
       "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi" } }
     },
     {
+      "type": "timeseries", "title": "CPU de la API: % del request (HPA 70 % · alerta 80 %)", "id": 13,
+      "description": "CPU de cada pod de la API dividida por su request. El HPA escala cuando el PROMEDIO supera el 70 %; la alerta CharmeetchicPodCpuAlta se dispara si un pod pasa el 80 % durante 2 minutos.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{pod}}", "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"charmeetchic\", container=\"api\"}[2m])) / sum by (pod) (kube_pod_container_resource_requests{namespace=\"charmeetchic\", container=\"api\", resource=\"cpu\"})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "custom": { "lineWidth": 1, "fillOpacity": 10, "thresholdsStyle": { "mode": "line+area" } }, "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 0.7 }, { "color": "red", "value": 0.8 } ] } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "type": "timeseries", "title": "HPA: réplicas actuales / deseadas / máximo", "id": 14,
+      "description": "Estado del HorizontalPodAutoscaler de la API (kube-state-metrics). Durante la demo de carga, las réplicas deseadas suben hasta el máximo del overlay.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "targets": [
+        { "refId": "A", "legendFormat": "actuales", "expr": "max(kube_horizontalpodautoscaler_status_current_replicas{namespace=\"charmeetchic\", horizontalpodautoscaler=\"charmeetchic-api\"})" },
+        { "refId": "B", "legendFormat": "deseadas", "expr": "max(kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"charmeetchic\", horizontalpodautoscaler=\"charmeetchic-api\"})" },
+        { "refId": "C", "legendFormat": "máximo", "expr": "max(kube_horizontalpodautoscaler_spec_max_replicas{namespace=\"charmeetchic\", horizontalpodautoscaler=\"charmeetchic-api\"})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "none", "min": 0, "decimals": 0, "custom": { "lineWidth": 2, "fillOpacity": 0 } }, "overrides": [ { "matcher": { "id": "byName", "options": "máximo" }, "properties": [ { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } } ] } ] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
       "type": "row", "title": "Tráfico, errores y latencia", "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }, "id": 20, "panels": []
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 }, "id": 20, "panels": []
     },
     {
       "type": "timeseries", "title": "Tasa de requests por endpoint (req/s)", "id": 21,
       "description": "Sin /actuator/** (scrape de Prometheus).",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 24 },
       "targets": [ { "refId": "A", "legendFormat": "{{method}} {{uri}}", "expr": "sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"charmeetchic-api\", uri!~\"/actuator.*\"}[5m]))" } ],
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "lineWidth": 1, "fillOpacity": 10, "stacking": { "mode": "normal" } } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
@@ -97,7 +121,7 @@
     {
       "type": "timeseries", "title": "Errores 5xx y 4xx (req/s)", "id": 22,
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 24 },
       "targets": [
         { "refId": "A", "legendFormat": "5xx", "expr": "sum(rate(http_server_requests_seconds_count{application=\"charmeetchic-api\", status=~\"5..\", uri!~\"/actuator.*\"}[5m])) or vector(0)" },
         { "refId": "B", "legendFormat": "4xx", "expr": "sum(rate(http_server_requests_seconds_count{application=\"charmeetchic-api\", status=~\"4..\", uri!~\"/actuator.*\"}[5m])) or vector(0)" },
@@ -114,7 +138,7 @@
       "type": "timeseries", "title": "Latencia p50 / p95 (todas las réplicas)", "id": 23,
       "description": "histogram_quantile sobre los buckets de http.server.requests. Umbral de la alerta p95: 300 ms.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 24 },
       "targets": [
         { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"charmeetchic-api\", uri!~\"/actuator.*\"}[5m])))" },
         { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"charmeetchic-api\", uri!~\"/actuator.*\"}[5m])))" }
@@ -124,25 +148,25 @@
     },
     {
       "type": "row", "title": "Logs", "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }, "id": 30, "panels": []
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 }, "id": 30, "panels": []
     },
     {
       "type": "logs", "title": "Logs de error recientes (Loki)", "id": 31,
       "description": "Logs JSON (ECS) de la API con nivel ERROR. Cada línea trae traceId para correlacionar una petición.",
       "datasource": { "type": "loki", "uid": "loki" },
-      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 25 },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 33 },
       "targets": [ { "refId": "A", "expr": "{namespace=\"charmeetchic\", container=\"api\"} | json | log_level=\"ERROR\"", "queryType": "range" } ],
       "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending", "enableLogDetails": true, "dedupStrategy": "none", "prettifyLogMessage": false }
     },
     {
       "type": "row", "title": "Pipeline (CI/CD, vía Pushgateway)", "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 }, "id": 40, "panels": []
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 42 }, "id": 40, "panels": []
     },
     {
       "type": "stat", "title": "Duración del último despliegue", "id": 41,
       "description": "Segundos desde que deploy-aks aplica los manifiestos de la API hasta que pasa el smoke test (apply -> rollout -> smoke test), por entorno.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 5, "w": 5, "x": 0, "y": 35 },
+      "gridPos": { "h": 5, "w": 5, "x": 0, "y": 43 },
       "targets": [ { "refId": "A", "legendFormat": "{{environment}}", "expr": "max by (environment) (charmeetchic_deploy_duration_seconds{job=\"charmeetchic-pipeline\"})" } ],
       "fieldConfig": { "defaults": { "unit": "s", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 300 }, { "color": "red", "value": 600 } ] } }, "overrides": [] },
       "options": { "colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } }
@@ -151,7 +175,7 @@
       "type": "stat", "title": "Cobertura de líneas / ramas", "id": 42,
       "description": "JaCoCo (unitarias + integración) del commit desplegado. Umbrales del pom.xml: 93 % líneas y 82 % ramas.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 5, "w": 5, "x": 5, "y": 35 },
+      "gridPos": { "h": 5, "w": 5, "x": 5, "y": 43 },
       "targets": [
         { "refId": "A", "legendFormat": "líneas", "expr": "max(charmeetchic_coverage_lines_percent{job=\"charmeetchic-pipeline\"})" },
         { "refId": "B", "legendFormat": "ramas", "expr": "max(charmeetchic_coverage_branches_percent{job=\"charmeetchic-pipeline\"})" }
@@ -163,7 +187,7 @@
       "type": "stat", "title": "Tests ejecutados", "id": 43,
       "description": "Total de tests (surefire + failsafe) del commit desplegado.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 5, "w": 4, "x": 10, "y": 35 },
+      "gridPos": { "h": 5, "w": 4, "x": 10, "y": 43 },
       "targets": [ { "refId": "A", "expr": "max(charmeetchic_tests_total{job=\"charmeetchic-pipeline\"})" } ],
       "fieldConfig": { "defaults": { "unit": "none", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [ { "color": "blue", "value": null } ] } }, "overrides": [] },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } }
@@ -171,7 +195,7 @@
     {
       "type": "stat", "title": "Último despliegue", "id": 44,
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 5, "w": 4, "x": 14, "y": 35 },
+      "gridPos": { "h": 5, "w": 4, "x": 14, "y": 43 },
       "targets": [ { "refId": "A", "legendFormat": "{{environment}}", "expr": "max by (environment) (charmeetchic_deploy_timestamp_seconds{job=\"charmeetchic-pipeline\"}) * 1000" } ],
       "fieldConfig": { "defaults": { "unit": "dateTimeFromNow", "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] } }, "overrides": [] },
       "options": { "colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } }
@@ -180,7 +204,7 @@
       "type": "table", "title": "Commit desplegado", "id": 45,
       "description": "charmeetchic_deploy_info{commit, image, run_id}: qué versión exacta corre en cada entorno.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 35 },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 43 },
       "targets": [ { "refId": "A", "expr": "max by (environment, commit, image, run_id) (charmeetchic_deploy_info{job=\"charmeetchic-pipeline\"})", "format": "table", "instant": true } ],
       "transformations": [ { "id": "organize", "options": { "excludeByName": { "Time": true, "Value": true }, "renameByName": { "environment": "Entorno", "commit": "Commit", "image": "Imagen", "run_id": "Run" } } } ],
       "fieldConfig": { "defaults": {}, "overrides": [] },
