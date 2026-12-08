@@ -627,9 +627,10 @@ jobs:
   # pruebas unitarias dentro del contenedor), el escaneo de Trivy y la verificación del contenedor.
   # Inmutabilidad: sha-<commit> se construye UNA sola vez. Un tag vX.Y.Z promueve ese mismo digest (sin rebuild) en
   # los tres registros y un re-run reutiliza la imagen existente.
-  # Credenciales: secrets del repositorio DOCKERHUB_USERNAME y DOCKERHUB_TOKEN (access token de Docker Hub con
-  # permiso Read & Write, no la contraseña) y ACR_LOGIN_SERVER, ACR_USERNAME y ACR_PASSWORD (token o service
-  # principal con rol AcrPush). Solo llegan como variables de entorno al login; nunca se escriben en archivos.
+  # Nombres (no son secretos): VARIABLES del repositorio DOCKERHUB_USERNAME, ACR_LOGIN_SERVER y ACR_USERNAME.
+  # Credenciales: SECRETS del repositorio DOCKERHUB_TOKEN (access token de Docker Hub con permiso Read & Write, no la
+  # contraseña de la cuenta) y ACR_PASSWORD (del token o service principal con rol AcrPush). Los secrets solo llegan
+  # como variables de entorno al login; nunca se escriben en archivos.
   publish-image:
     runs-on: ubuntu-latest
     needs: [build-and-test, docker-build]
@@ -658,26 +659,38 @@ jobs:
 
       # GHCR exige el nombre en minúsculas (el dueño del repositorio tiene mayúsculas). sha-<7 caracteres>
       # coincide con el tag que genera metadata-action (type=sha, format=short).
-      # Los nombres de Docker Hub y ACR salen de secrets: GitHub los enmascara (***) en el log y no permite pasarlos
-      # como outputs del job, por eso deploy-aks vuelve a armar el nombre de ACR desde su secret.
-      # Si falta alguno de los secrets de los registros, el job falla ANTES de publicar en ninguno: o se publica en
+      # Los nombres de Docker Hub y ACR salen de VARIABLES del repositorio (vars.*), no de secrets. Un nombre de
+      # usuario o de registro no es secreto, y si lo fuera GitHub enmascararía su valor en todo el job y DESCARTARÍA
+      # cualquier output que lo contenga ("may contain secret"): como el usuario de Docker Hub coincide con el dueño
+      # del repositorio, el output "image" (ghcr.io/<dueño>/charmeetchic-api) llegaba vacío al job deploy. Solo el
+      # token de Docker Hub y la contraseña de ACR son secrets.
+      # Si falta alguna variable o secret de los registros, el job falla ANTES de publicar en ninguno: o se publica en
       # los tres o en ninguno.
       - name: Nombres de las imágenes y tag inmutable
         id: vars
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          ACR_USERNAME: ${{ vars.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
           set -euo pipefail
-          missing=""
-          for s in DOCKERHUB_USERNAME DOCKERHUB_TOKEN ACR_LOGIN_SERVER ACR_USERNAME ACR_PASSWORD; do
-            [ -n "${!s}" ] || missing="${missing} ${s}"
+          missing_vars=""
+          for v in DOCKERHUB_USERNAME ACR_LOGIN_SERVER ACR_USERNAME; do
+            [ -n "${!v}" ] || missing_vars="${missing_vars} ${v}"
           done
-          if [ -n "$missing" ]; then
-            echo "::error title=Faltan secrets de los registros::Carga en Settings -> Secrets and variables -> Actions:${missing}. Ver docs/workflow.md (Publicación en tres registros)."
+          missing_secrets=""
+          for s in DOCKERHUB_TOKEN ACR_PASSWORD; do
+            [ -n "${!s}" ] || missing_secrets="${missing_secrets} ${s}"
+          done
+          if [ -n "$missing_vars" ]; then
+            echo "::error title=Faltan variables de los registros::Faltan estas variables en Settings -> Secrets and variables -> Actions -> pestaña Variables:${missing_vars}. Ver docs/workflow.md, job publish-image."
+          fi
+          if [ -n "$missing_secrets" ]; then
+            echo "::error title=Faltan secrets de los registros::Faltan estos secrets en Settings -> Secrets and variables -> Actions -> pestaña Secrets:${missing_secrets}. Ver docs/workflow.md, job publish-image."
+          fi
+          if [ -n "${missing_vars}${missing_secrets}" ]; then
             exit 1
           fi
           {
@@ -703,15 +716,15 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # ACR con un token de repositorio o un service principal con rol AcrPush (solo puede publicar imágenes).
       - name: Login en Azure Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ secrets.ACR_LOGIN_SERVER }}
-          username: ${{ secrets.ACR_USERNAME }}
+          registry: ${{ vars.ACR_LOGIN_SERVER }}
+          username: ${{ vars.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
       # El tag sha-<commit> es INMUTABLE: una vez publicado, nunca se reconstruye ni se sobrescribe (incidente
@@ -909,8 +922,8 @@ jobs:
             echo
             while read -r tag; do [ -n "$tag" ] && echo "- \`${tag}\`"; done <<< "$TAGS"
             echo
-            echo "Los nombres de Docker Hub y ACR vienen de secrets: GitHub puede mostrarlos como \`***\`. El digest es el"
-            echo "identificador del artefacto y es idéntico en los tres (lo comprobó el paso de replicación)."
+            echo "El digest es el identificador del artefacto y es idéntico en los tres registros (lo comprobó el paso de"
+            echo "replicación)."
             echo
             echo "Descargar por digest (inmutable): \`docker pull ${IMAGE}@${DIGEST}\`"
             echo
@@ -995,11 +1008,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Defensa: si IMAGE o DIGEST llegan vacíos, docker pull fallaría con un "invalid reference format" poco claro.
+      # La causa más probable es que GitHub descartó el output de publish-image porque su valor coincide con un secret
+      # (log de publish-image: "Skip output 'image' since it may contain secret").
       - name: Descargar la imagen y cargarla en kind
         run: |
           set -euo pipefail
-          if [ -z "${DIGEST}" ]; then
-            echo "::error::publish-image no entregó el digest de la imagen"
+          if [ -z "${IMAGE}" ] || [ -z "${DIGEST}" ]; then
+            echo "::error title=publish-image no entregó la imagen::IMAGE='${IMAGE}' DIGEST='${DIGEST}'. Causa probable: GitHub descartó el output de publish-image porque su valor contiene el de un secret (busca 'Skip output' en el log de publish-image). Los nombres de usuario y de registro deben ser variables (vars), no secrets: ver docs/workflow.md."
             exit 1
           fi
           docker pull "${IMAGE}@${DIGEST}"
@@ -1229,9 +1245,8 @@ jobs:
       ENVIRONMENT: production
       OVERLAY: aks
       NAMESPACE: charmeetchic
-      # IMAGE (el repositorio en ACR) lo fija el paso "Verificar la imagen en Azure Container Registry": viene de un
-      # secret y GitHub no deja pasarlo como output de publish-image. El digest sí viene de publish-image y es el
-      # mismo en GHCR, Docker Hub y ACR.
+      # IMAGE (el repositorio en ACR) lo fija el paso "Verificar la imagen en Azure Container Registry" a partir de la
+      # variable ACR_LOGIN_SERVER. El digest viene de publish-image y es el mismo en GHCR, Docker Hub y ACR.
       SHA_TAG: ${{ needs.publish-image.outputs.sha-tag }}
       DIGEST: ${{ needs.publish-image.outputs.digest }}
       COVERAGE_LINES: ${{ needs.build-and-test.outputs.coverage-lines }}
@@ -1313,13 +1328,13 @@ jobs:
       - name: Login en Azure Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ secrets.ACR_LOGIN_SERVER }}
-          username: ${{ secrets.ACR_USERNAME }}
+          registry: ${{ vars.ACR_LOGIN_SERVER }}
+          username: ${{ vars.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Verificar la imagen en Azure Container Registry
         env:
-          ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
         run: |
           set -euo pipefail
           if [ -z "${DIGEST}" ]; then

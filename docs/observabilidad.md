@@ -342,15 +342,20 @@ despliegue sale de un commit nuevo, ya con la promoción inmutable.
 
 3. **Azure Container Registry adjuntado al clúster** (una vez): los nodos de AKS descargan la imagen con la identidad
    administrada del kubelet (rol `AcrPull`), sin `imagePullSecret`. El pipeline publica en ACR con credenciales de
-   solo publicación (rol `AcrPush`) guardadas como secrets del repositorio:
+   solo publicación (rol `AcrPush`): el usuario y el servidor como **variables** del repositorio y la contraseña como
+   **secret** (los nombres no son secretos; como secrets, GitHub descartaría los outputs que los contienen):
 
    ```bash
    az acr create --resource-group rg-charmeetchic --name <acr> --sku Basic
    az aks update --resource-group rg-charmeetchic --name aks-charmeetchic --attach-acr <acr>
-   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD (de un token o service principal con AcrPush)
+   gh variable set ACR_LOGIN_SERVER --body "<acr>.azurecr.io"
+   gh variable set ACR_USERNAME --body "<usuario del token o appId del service principal>"
+   gh secret set ACR_PASSWORD      # contraseña del token o del service principal (AcrPush)
    ```
 
-   Docker Hub usa `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN` (access token con permiso *Read & Write*).
+   Docker Hub usa la variable `DOCKERHUB_USERNAME` y el secret `DOCKERHUB_TOKEN` (access token con permiso
+   *Read & Write*). Si antes estaban cargados como secrets, borrar los secrets `DOCKERHUB_USERNAME`,
+   `ACR_LOGIN_SERVER` y `ACR_USERNAME` después de crear las variables.
 4. **Push a `main`** (merge de una release): `deploy-aks` instala o actualiza el stack, despliega la API y publica las
    métricas. Todo es idempotente: volver a correrlo no duplica nada y conserva las contraseñas ya generadas.
 5. **Correo de las alertas**: secrets `SMTP_USERNAME`, `SMTP_PASSWORD` y `ALERT_EMAIL_TO` en el environment
