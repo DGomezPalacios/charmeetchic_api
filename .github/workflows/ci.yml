@@ -1248,6 +1248,25 @@ jobs:
       - name: Checkout del código
         uses: actions/checkout@v4
 
+      # Correo de las alertas (Alertmanager -> SMTP de Gmail): los tres datos vienen de secrets del environment
+      # production y NUNCA del repositorio. Se comprueban al inicio, antes de tocar el clúster: si falta alguno, el
+      # job falla aquí con un mensaje que dice cuál cargar (sin mostrar ningún valor).
+      - name: Verificar los secrets del correo de alertas
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+        run: |
+          missing=""
+          for s in SMTP_USERNAME SMTP_PASSWORD ALERT_EMAIL_TO; do
+            [ -n "${!s}" ] || missing="${missing} ${s}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=Faltan secrets del correo de alertas::Carga en Settings -> Environments -> production:${missing} (SMTP_USERNAME = cuenta de Gmail que envía, SMTP_PASSWORD = contraseña de aplicación de Google, ALERT_EMAIL_TO = destinatario). Ver docs/observabilidad.md (Demo de alertas por correo)."
+            exit 1
+          fi
+          echo "Secrets del correo de alertas presentes."
+
       - name: Instalar kubectl, kustomize y helm (versión fija + checksum)
         run: |
           set -euo pipefail
@@ -1318,7 +1337,17 @@ jobs:
       # Stack de observabilidad con versiones fijas (k8s/observability/versions.env). helm upgrade --install es
       # idempotente: la primera vez instala, después solo aplica lo que cambió (o nada). La contraseña de Grafana
       # se genera en el runner SOLO si el Secret no existe (no se rota en cada despliegue) y no se imprime.
+      # Correo de Alertmanager (secrets del environment production, nada en el repositorio ni en el log):
+      #  - Secret alertmanager-smtp (contraseña, usuario y destinatario) creado o ACTUALIZADO en cada despliegue con
+      #    create --dry-run=client | apply: rotar SMTP_PASSWORD en GitHub basta para que Alertmanager use la nueva.
+      #    Alertmanager lo monta (alertmanagerSpec.secrets) y lee la contraseña con smtp_auth_password_file.
+      #  - Usuario SMTP, remitente y destinatario: values temporal en JSON (scripts/ci/alertmanager-smtp-values.sh),
+      #    permisos 600 en RUNNER_TEMP, segundo -f del helm upgrade de kps y borrado al salir del paso (trap).
       - name: Instalar o actualizar el stack de monitoreo (Helm)
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
         run: |
           set -euo pipefail
           . k8s/observability/versions.env
@@ -1330,10 +1359,21 @@ jobs:
               --from-literal=admin-user=admin --from-literal=admin-password="${GRAFANA_PASSWORD}"
             echo "Secret grafana-admin creado (contraseña aleatoria, no se muestra)."
           fi
+          kubectl -n monitoring create secret generic alertmanager-smtp \
+            --from-literal=smtp-username="${SMTP_USERNAME}" \
+            --from-literal=smtp-password="${SMTP_PASSWORD}" \
+            --from-literal=alert-email-to="${ALERT_EMAIL_TO}" \
+            --dry-run=client -o yaml \
+            | kubectl label --local -f - app.kubernetes.io/part-of=charmeetchic-observability --dry-run=client -o yaml \
+            | kubectl apply -f -
+          SMTP_VALUES="$RUNNER_TEMP/alertmanager-smtp-values.json"
+          trap 'rm -f "$SMTP_VALUES"' EXIT
+          scripts/ci/alertmanager-smtp-values.sh "$SMTP_VALUES"
           PROM_REPO=https://prometheus-community.github.io/helm-charts
           GRAFANA_REPO=https://grafana.github.io/helm-charts
           helm upgrade --install kps kube-prometheus-stack --repo "$PROM_REPO" --version "$KPS_CHART_VERSION" \
-            -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml --wait --timeout 15m
+            -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml -f "$SMTP_VALUES" --wait --timeout 15m
+          rm -f "$SMTP_VALUES"
           helm upgrade --install loki loki --repo "$GRAFANA_REPO" --version "$LOKI_CHART_VERSION" \
             -n monitoring -f k8s/observability/loki-values.yaml --wait --timeout 10m
           helm upgrade --install alloy alloy --repo "$GRAFANA_REPO" --version "$ALLOY_CHART_VERSION" \
