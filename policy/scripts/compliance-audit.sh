@@ -3,7 +3,7 @@
 # Auditoría de cumplimiento automatizada (job compliance-audit del CI; también se corre en local).
 #
 #   1. Renderiza los manifiestos: kustomize build de los overlays dev, prod y aks y de k8s/observability, el pod
-#      del smoke test (k8s/ci) y helm template de los charts del stack de monitoreo (versiones fijas en
+#      del smoke test (k8s/ci), el Job de carga de la demo (k8s/demo) y helm template de los charts del stack de monitoreo (versiones fijas en
 #      k8s/observability/versions.env, con nuestros values).
 #   2. Genera el input del repositorio (policy/scripts/repo-facts.sh).
 #   3. Evalúa las políticas OPA/Rego de policy/ con conftest: kubernetes (manifiestos), workflow (GitHub
@@ -33,6 +33,8 @@ for overlay in dev prod aks; do
 done
 kustomize build k8s/observability > "$RENDER/observability.yaml"
 cp k8s/ci/smoke-test-pod.yaml "$RENDER/ci-smoke-test-pod.yaml"
+# Job generador de carga de la demo de alertas (scripts/demo/generar-carga.sh): mismas políticas que cualquier workload.
+cp k8s/demo/generador-carga-job.yaml "$RENDER/ci-demo-generador-carga.yaml"
 
 if [ "${SKIP_CHARTS:-0}" != "1" ]; then
   PROM_REPO=https://prometheus-community.github.io/helm-charts

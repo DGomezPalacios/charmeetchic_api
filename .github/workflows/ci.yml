@@ -525,8 +525,8 @@ jobs:
       #  -strict: rechaza campos que no existen en el esquema (p. ej. "readinesProbe" mal escrito), que
       #           kubectl ignoraría en silencio.
       #  -summary: imprime el total de recursos válidos, inválidos y con error.
-      # También se validan el Secret de ejemplo y el pod del smoke test del job deploy, que no forman parte
-      # de ningún overlay.
+      # También se validan el Secret de ejemplo, el pod del smoke test del job deploy y el Job generador de carga
+      # de la demo de alertas (k8s/demo), que no forman parte de ningún overlay.
       # Los recursos de Prometheus Operator (ServiceMonitor, PrometheusRule de k8s/observability) son CRDs sin
       # esquema en el catálogo oficial: se validan contra el catálogo de CRDs de datreeio fijado a un COMMIT
       # (no a main), así un campo mal ubicado en un ServiceMonitor también se detecta antes del despliegue.
@@ -540,7 +540,7 @@ jobs:
             -schema-location default \
             -schema-location "$CRD_SCHEMAS" \
             rendered/dev.yaml rendered/prod.yaml rendered/aks.yaml rendered/observability.yaml \
-            k8s/base/postgres-secret.example.yaml k8s/ci/smoke-test-pod.yaml
+            k8s/base/postgres-secret.example.yaml k8s/ci/smoke-test-pod.yaml k8s/demo/generador-carga-job.yaml
 
   # Job compliance-audit: auditoría de cumplimiento automatizada con políticas OPA/Rego (conftest). Evalúa los
   # manifiestos RENDERIZADOS (overlays dev, prod y aks, k8s/observability, el pod del smoke test y los charts de
