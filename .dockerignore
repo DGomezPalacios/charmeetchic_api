@@ -55,3 +55,6 @@ k8s/
 # Archivos de Docker (no forman parte del build)
 Dockerfile
 .dockerignore
+
+# Suite de aceptación (Newman): corre contra la API desplegada, no forma parte de la imagen
+tests/

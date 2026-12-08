@@ -12,9 +12,11 @@ crecer hacia un ecommerce (carrito, checkout, pagos).
   API Gateway (`gateway/`)
 - **Streaming:** Apache Kafka (3 Zookeeper + 3 brokers, RF 3, DLT) · microservicio `kafka-admin/` · Kafka UI
 - **Base de datos:** H2 en memoria (desarrollo y tests) · PostgreSQL (perfil `prod` en Azure/Codespaces y `k8s` en Kubernetes)
-- **Contenedores y despliegue:** Docker (imagen multi-etapa publicada en GHCR) · docker-compose de producción ·
-  Kubernetes con Kustomize · kind
-- **CI/CD:** GitHub Actions · JaCoCo · SonarCloud · Trivy · Dependabot · conftest (OPA/Rego) · despliegue en AKS
+- **Contenedores y despliegue:** Docker (imagen multi-etapa con pruebas unitarias en contenedor, publicada con el mismo
+  digest en GHCR, Docker Hub y Azure Container Registry) · docker-compose de producción · Kubernetes con Kustomize ·
+  kind · AKS
+- **CI/CD:** GitHub Actions · JaCoCo · SonarCloud · Trivy · Dependabot · conftest (OPA/Rego) · pruebas de aceptación
+  con Newman · despliegue en AKS
 - **Observabilidad:** Actuator + Micrometer · Prometheus · Grafana · Alertmanager · Loki + Grafana Alloy · Pushgateway
 - **Autenticación:** **Firebase Authentication**. La API valida los *ID tokens* de Firebase (firma RS256 con las claves
   públicas de Google, emisor, audiencia, `sub` y expiración)
@@ -37,6 +39,8 @@ siguiendo GitFlow con PR obligatorios y CI/CD en GitHub Actions. El pipeline com
   automático y justificación de los parámetros.
 - [docs/observabilidad.md](docs/observabilidad.md): métricas, logs, alertas, dashboard, políticas de cumplimiento y
   despliegue en AKS (Evaluación 3).
+- [Evaluación Final Transversal](#evaluación-final-transversal): mapa de cumplimiento de la pauta (cada punto del
+  Ítem I → dónde está en el repositorio y qué lo evidencia) y equivalencias AWS ↔ Azure.
 
 ---
 
@@ -1198,6 +1202,85 @@ Detalle completo (arquitectura, tabla métrica → decisión, políticas, gates 
 
 ---
 
+## Evaluación Final Transversal
+
+Entrega final de **Ingeniería DevOps (DOY0101)**: el ciclo de vida completo de la API automatizado con GitHub Actions,
+desde la rama hasta producción en Azure Kubernetes Service. Esta etapa agregó tres piezas sobre lo construido en las
+evaluaciones anteriores:
+
+1. **Pruebas unitarias dentro del contenedor (IE7):** etapa `test` del [`Dockerfile`](Dockerfile), que el job
+   `docker-build` construye con `docker build --target test` antes de la imagen final. Si una prueba falla, no se
+   construye ni se publica nada. La imagen final no contiene las pruebas ni sus dependencias.
+2. **Publicación en Docker Hub y Azure Container Registry (IE7):** `publish-image` publica **el mismo digest** en GHCR,
+   Docker Hub y ACR, con los mismos tags (`sha-<commit>`, rama y `X.Y.Z`/`X.Y`), solo si las pruebas pasaron. ACR es el
+   registro del que descarga AKS (`--attach-acr`, sin `imagePullSecrets`).
+3. **Pruebas de aceptación antes de producción (IE13):** suite de Newman en [`tests/acceptance/`](tests/acceptance/)
+   que corre en el job `deploy` contra la API desplegada en kind; `deploy-aks` depende de `deploy`, así que AKS solo se
+   actualiza si la suite pasó.
+
+El pipeline completo está en [docs/workflow.md](docs/workflow.md) y los gates en
+[docs/observabilidad.md](docs/observabilidad.md#cómo-se-detiene-el-pipeline-ante-fallas-críticas).
+
+### Mapa de cumplimiento (Ítem I de la pauta)
+
+| Punto de la pauta | IE | Dónde está en el repositorio | Evidencia |
+|---|:---:|---|---|
+| **1. Entorno, repositorio y branching** | | | |
+| Esquema de branches en GitHub (`main`, `develop`, `feature/*`, `hotfix/*`) | IE1 | [CONTRIBUTING.md › Modelo de ramas](CONTRIBUTING.md#modelo-de-ramas-gitflow) · [docs/workflow.md](docs/workflow.md#flujo-de-ramas-gitflow) · [Justificación del modelo de ramificación](#justificación-del-modelo-de-ramificación) (GitFlow frente a GitHub Flow y trunk-based) | Ramas `main` y `develop` protegidas; `git branch -a`; job `gitflow-guard`, que rechaza un PR a `main` que no venga de `develop` ni de `hotfix/*` |
+| Nueva característica y hotfix con pull requests | IE3 | [CONTRIBUTING.md › Flujo de merge](CONTRIBUTING.md#flujo-de-merge) | Features: PR #1 (`feature/health-version`), #2 (`feature/filtro-precio`) … #35 (`feature/observabilidad`). Hotfix: PR #5 (`hotfix/firebase-project-id` → `v1.0.1`) y PR #37 (`hotfix/imagen-inmutable` → `v3.0.1`) con back-merge a `develop` (PR #38). `git log --graph --oneline`, tags `v1.0.0` … `v3.0.1` |
+| Propósito y uso de cada branch | IE5 | [CONTRIBUTING.md](CONTRIBUTING.md) (ramas, naming, Conventional Commits en español, PR, versionado semántico, revisión) · [`.github/pull_request_template.md`](.github/pull_request_template.md) | Historial con Conventional Commits; cada PR con la plantilla |
+| **2. GitHub Actions y Docker** | | | |
+| Dockerfile para contenerizar la aplicación | IE2 | [`Dockerfile`](Dockerfile): multi-etapa (build → test opcional → JRE Alpine), imágenes base fijadas por digest, usuario no root, layered jar, `HEALTHCHECK` · [`.dockerignore`](.dockerignore) | `docker build -t charmeetchic-api:local .` |
+| GitHub Actions para automatizar | IE4 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Pestaña *Actions*; badge CI del README |
+| Construcción de la imagen Docker | IE6 | Jobs `docker-build` (Buildx, cache `gha`, labels OCI, Trivy, contenedor `healthy`) y `publish-image` (SBOM, provenance, atestación) | Job Summary de `publish-image`; `docker buildx imagetools inspect` |
+| Pruebas unitarias **dentro del contenedor** | IE7 | Etapa `test` del `Dockerfile` · step *Pruebas unitarias en contenedor (docker build --target test)* de `docker-build` | Log del step: `Tests run: 197, Failures: 0` y `Pruebas unitarias OK dentro del contenedor`. Localmente: `docker build --target test .` |
+| Publicación en **Docker Hub** si las pruebas son exitosas | IE7 | `publish-image` (`needs: [build-and-test, docker-build]`) · [`scripts/ci/replicate-image.sh`](scripts/ci/replicate-image.sh) | Job Summary *Imagen publicada en tres registros*: GHCR, Docker Hub y ACR con el mismo `sha256`; `docker pull <usuario>/charmeetchic-api@<digest>` |
+| Acciones en cada push a `develop` y en PR a `main` | IE9 | `on:` de `ci.yml` (`push` a `develop`/`main`/tags y `pull_request` a `main`/`develop`) · [tabla de eventos](docs/workflow.md#cuándo-corre-cada-job) | Ejecuciones *push* y *pull_request* en *Actions*; checks requeridos en cada PR |
+| **3. Análisis de código y seguridad** | | | |
+| SonarQube en cada PR a `main` | IE8 | Job `sonarcloud` (SonarQube Cloud, `-Dsonar.qualitygate.wait=true`) · [CONTRIBUTING.md › Política de calidad](CONTRIBUTING.md#política-de-calidad) | Check de SonarCloud en los PRs; badges *Quality Gate* y *Coverage* |
+| Análisis de dependencias y escaneo de secretos | IE8 | [`.github/dependabot.yml`](.github/dependabot.yml) (Maven, Docker, Actions, npm) · Secret scanning con *push protection* · SonarCloud · Trivy (imagen) · regla `REPO-02` de conftest (credenciales versionadas). Snyk no se usó: Dependabot + Trivy cubren dependencias e imagen | *Security → Dependabot alerts / Code scanning / Secret scanning*; [CONTRIBUTING.md › Política de seguridad](CONTRIBUTING.md#política-de-seguridad) |
+| El pipeline se interrumpe ante problemas críticos | IE9 | Gate de Trivy (CRITICAL corregible), quality gate, cobertura mínima, `compliance-audit`, `k8s-validate`; `needs` encadenados | [Tabla de gates](docs/observabilidad.md#cómo-se-detiene-el-pipeline-ante-fallas-críticas) (17 gates) y evidencia real de los PRs #14 y #30 |
+| **4. Despliegue seguro y continuo** | | | |
+| Despliegue continuo en producción simulada con Kubernetes | IE10 | Job `deploy` (kind: `staging` en `develop`, `production` en `main`) y job `deploy-aks` (AKS real) · [`k8s/`](k8s/) (Kustomize, HPA, PDB, NetworkPolicy, Pod Security *restricted*) · [docs/kubernetes.md](docs/kubernetes.md) | Pestaña *Deployments*; Job Summary con pods, `rollout history` y smoke test; anotaciones de trazabilidad en los pods |
+| Istio para redes y métricas | IE12 | **No implementado** (opcional según el docente). La red entre servicios usa Services de Kubernetes y `NetworkPolicy`; las métricas, Prometheus con ServiceMonitor | — |
+| AWS CloudWatch para analizar métricas | IE12 | El proyecto se desplegó en **Azure**; el equivalente es el stack de [`k8s/observability/`](k8s/observability/): Prometheus, Alertmanager, Grafana (dashboard versionado), Loki + Alloy y Pushgateway con métricas del pipeline. Ver [equivalencias](#equivalencias-aws--este-proyecto) | Dashboard *Charme et Chic - API y pipeline*; [docs/observabilidad.md](docs/observabilidad.md) |
+| Monitoreo con alertas y **notificación por correo** (CloudWatch Alarms + SNS email) | IE11, IE12 | Reglas de [`api-prometheusrule.yaml`](k8s/observability/api-prometheusrule.yaml) (API caída, target caído, 5xx, latencia p95, memoria, reinicios y CPU > 80 % del request) → Alertmanager con receptor `email` por SMTP de Gmail (`send_resolved: true`, correos `[FIRING]` y `[RESOLVED]`). Credenciales solo en secrets del environment `production` y en el Secret `alertmanager-smtp` · scripts de demo en [`scripts/demo/`](scripts/demo/) | Correos recibidos al generar carga (`generar-carga.sh`: HPA escala y `CharmeetchicPodCpuAlta`) y al simular una caída (`simular-caida.sh`: `CharmeetchicApiSinReplicas`); [Demo de alertas por correo](docs/observabilidad.md#demo-de-alertas-por-correo) |
+| Pruebas de aceptación antes de producción | IE13 | [`tests/acceptance/`](tests/acceptance/) (Newman 6.2.3) · steps de aceptación del job `deploy` · `deploy-aks` con `needs: deploy` | Artefacto `reporte-aceptacion` (JUnit + JSON) y tabla por request en el Job Summary de `deploy` |
+| Políticas de GitHub con revisiones y aprobaciones para desplegar | IE13 | Protección de `main` y `develop` (PR obligatorio, checks requeridos, conversaciones resueltas) · environment `production` con *Required reviewers* · `gitflow-guard` · auditoría `compliance-audit` | `deploy` y `deploy-aks` esperan la aprobación en *Actions*; [CONTRIBUTING.md › Estrategia de revisión](CONTRIBUTING.md#estrategia-de-revisión) |
+
+### Equivalencias AWS ↔ este proyecto
+
+La pauta nombra servicios de AWS. El proyecto se desplegó en **Microsoft Azure** y en
+un clúster **kind** dentro del runner como entorno cloud simulado, así que cada servicio de AWS tiene un equivalente
+funcional:
+
+| AWS | En este proyecto | Dónde |
+|---|---|---|
+| Amazon EKS | **Azure Kubernetes Service (AKS)**; kind como producción simulada en el CI | Jobs `deploy-aks` y `deploy`; [`k8s/overlays/aks`](k8s/overlays/aks/) |
+| Amazon ECR | **Azure Container Registry** (lo usa AKS) y **GitHub Container Registry** (origen, con atestación); Docker Hub como registro de distribución | Job `publish-image` |
+| CloudWatch Metrics y Alarms | **Prometheus** (ServiceMonitor, PrometheusRule) | [`k8s/observability/`](k8s/observability/) |
+| CloudWatch Logs | **Loki** + Grafana Alloy (logs JSON con `traceId`) | `loki-values.yaml`, `alloy-values.yaml` |
+| CloudWatch Dashboards | **Grafana** (dashboard versionado como JSON) | [`k8s/observability/dashboards/`](k8s/observability/dashboards/) |
+| Amazon SNS (notificación de alarmas por email) | **Alertmanager** con receptor `email` (SMTP de Gmail, `[FIRING]`/`[RESOLVED]`) | `kube-prometheus-stack-values.yaml`; [demo](docs/observabilidad.md#demo-de-alertas-por-correo) |
+| AWS CodePipeline / CodeBuild | **GitHub Actions** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+| IAM y Secrets Manager | **Secrets de GitHub** (repositorio y Environments, con *Required reviewers*), **Secrets de Kubernetes** generados en el runner, `GITHUB_TOKEN` con permisos mínimos por job e **identidad administrada** de AKS para descargar de ACR | `ci.yml`, [docs/kubernetes.md › Secretos](docs/kubernetes.md#secretos) |
+
+**Istio** no se implementó (opcional según el docente): con un solo servicio desplegado en el clúster, el balanceo lo
+hace el Service de Kubernetes y el aislamiento, las `NetworkPolicy`.
+
+### Cómo verificarlo localmente
+
+```bash
+mvn -B verify                                          # unitarias + integración + cobertura
+docker build --target test -t charmeetchic-api:test .  # unitarias dentro del contenedor
+docker build -t charmeetchic-api:local .               # imagen final (sin pruebas)
+docker run -d --name cc-api -p 8080:8080 charmeetchic-api:local
+tests/acceptance/run-acceptance.sh http://localhost:8080   # suite de aceptación (Newman)
+docker rm -f cc-api
+```
+
+---
+
 ## Justificación del modelo de ramificación
 
 Cuando integré las dos ramas feature dentro de `develop`, la rama `main` no sufrió ningún cambio. En una tienda real como Charme et Chic esto es fundamental: `main` representa lo que los clientes están usando para comprar en tiempo real, por lo que no podemos arriesgar la estabilidad de la producción mientras desarrollamos el carrito o la pasarela de pagos. Aunque existen alternativas como GitHub Flow, este modelo envía cada integración directamente a `main`, careciendo de una capa de aislamiento como `develop` para acumular funcionalidades grandes antes de lanzarlas. Por otro lado, Trunk-Based Development exige una alta madurez técnica y el uso intensivo de feature flags (conmutadores de código) para ocultar cambios incompletos en producción, algo inviable sin un equipo dedicado. En nuestro contexto colaborativo en la nube, la combinación de GitHub y GitHub Actions es el eje del flujo: GitHub centraliza el código y gestiona los Pull Requests con reglas de protección, mientras que Actions ejecuta automáticamente el workflow con los steps de `mvn -B verify` (que compila, ejecuta la suite de pruebas unitarias e integración —incluidas `FirebaseAuthIntegrationTest` y `ApiIntegrationTest` con H2— y empaqueta el JAR) seguido del smoke test al endpoint `/api/health` antes de autorizar la fusión.
@@ -1349,3 +1432,17 @@ En el desarrollo de esta tercera evaluación se utilizaron herramientas de intel
 - Anthropic. (2026). *Claude* (versión consultada en noviembre de 2026) [Modelo de lenguaje de gran tamaño]. https://claude.ai
 - Anthropic. (2026). *Claude Code* (versión consultada en noviembre de 2026) [Herramienta de asistencia de programación con IA]. https://claude.com/claude-code
 - Google. (2026). *Gemini* (versión consultada en noviembre de 2026) [Modelo de lenguaje de gran tamaño]. https://gemini.google.com
+
+---
+
+## Conclusiones (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->
+
+## Reflexión personal (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->
+
+## Declaración de uso de IA (Evaluación Final Transversal)
+
+<!-- A completar por la autora -->

@@ -103,9 +103,25 @@ prometheus:
             requests:
               storage: 8Gi
 
+# Alertmanager: notificaciones por CORREO (SMTP de Gmail) de las alertas de la API, al dispararse y al resolverse.
+# Equivale a CloudWatch Alarms + SNS (suscripción email) en AWS.
+#
+# Aquí NO hay ningún correo, usuario ni contraseña. Los pone el job deploy-aks en cada despliegue, desde los
+# secrets SMTP_USERNAME, SMTP_PASSWORD y ALERT_EMAIL_TO del environment production:
+#   - contraseña: Secret alertmanager-smtp (namespace monitoring), montado en el pod por alertmanagerSpec.secrets
+#     en /etc/alertmanager/secrets/alertmanager-smtp/ y leído con smtp_auth_password_file (no entra a la config);
+#   - usuario (global.smtp_auth_username) y las plantillas "charmeetchic.email.from" / "charmeetchic.email.to"
+#     (templateFiles["charmeetchic-correo-direcciones.tmpl"]): un values temporal en JSON generado en el runner,
+#     que se pasa como segundo -f al helm upgrade y se borra al terminar el paso.
+# Sin ese values temporal la configuración sigue siendo válida, pero los correos fallan al enviarse (plantillas de
+# remitente/destinatario sin definir). Detalle y demo en docs/observabilidad.md ("Demo de alertas por correo").
 alertmanager:
   alertmanagerSpec:
     retention: 72h
+    # Monta el Secret alertmanager-smtp (lo crea deploy-aks antes del helm upgrade) en
+    # /etc/alertmanager/secrets/alertmanager-smtp/: clave smtp-password, que lee smtp_auth_password_file.
+    secrets:
+      - alertmanager-smtp
     resources:
       requests:
         cpu: 10m
@@ -113,6 +129,112 @@ alertmanager:
       limits:
         cpu: 100m
         memory: 128Mi
+
+  # Configuración de Alertmanager (reemplaza la del chart; las listas no se mezclan con las por defecto).
+  config:
+    global:
+      resolve_timeout: 5m
+      # Gmail por STARTTLS en el 587 (smtp_require_tls: Alertmanager exige el STARTTLS; si el servidor no lo
+      # ofrece, no envía la contraseña). La contraseña es una "contraseña de aplicación" de Google (cuenta con
+      # verificación en dos pasos), no la contraseña de la cuenta.
+      smtp_smarthost: smtp.gmail.com:587
+      smtp_require_tls: true
+      smtp_auth_password_file: /etc/alertmanager/secrets/alertmanager-smtp/smtp-password
+    # Mismas inhibiciones que trae el chart: una critical silencia la warning de la misma alerta y namespace.
+    inhibit_rules:
+      - source_matchers: ['severity = critical']
+        target_matchers: ['severity =~ warning|info']
+        equal: [namespace, alertname]
+      - source_matchers: ['severity = warning']
+        target_matchers: ['severity = info']
+        equal: [namespace, alertname]
+      - source_matchers: ['alertname = InfoInhibitor']
+        target_matchers: ['severity = info']
+        equal: [namespace]
+      - target_matchers: ['alertname = InfoInhibitor']
+    route:
+      # Por defecto nada se notifica: solo lo que coincide con una ruta de abajo llega a un correo.
+      receiver: "null"
+      # Un correo por alerta (alertname), con todos sus pods juntos.
+      group_by: [alertname]
+      # 30 s para juntar las alertas de un mismo grupo antes del primer correo; 2 min entre correos de un grupo
+      # que cambia (nuevo pod afectado o resolución); 4 h para repetir un problema que sigue sin resolverse.
+      group_wait: 30s
+      group_interval: 2m
+      repeat_interval: 4h
+      routes:
+        # Watchdog (siempre activa: prueba que el pipeline de alertas funciona) e InfoInhibitor: nunca por correo.
+        - receiver: "null"
+          matchers: ['alertname =~ "Watchdog|InfoInhibitor"']
+        # Alertas de la API (namespace charmeetchic) warning o critical: correo.
+        - receiver: email
+          matchers:
+            - namespace = "charmeetchic"
+            - severity =~ "warning|critical"
+    receivers:
+      - name: "null"
+      - name: email
+        email_configs:
+          - send_resolved: true
+            # Remitente y destinatario: plantillas definidas en el values temporal de deploy-aks (ver arriba).
+            from: '{{ template "charmeetchic.email.from" . }}'
+            to: '{{ template "charmeetchic.email.to" . }}'
+            headers:
+              Subject: '{{ template "charmeetchic.email.subject" . }}'
+            html: '{{ template "charmeetchic.email.html" . }}'
+            text: '{{ template "charmeetchic.email.text" . }}'
+    templates:
+      - /etc/alertmanager/config/*.tmpl
+
+  # Plantillas del correo (Go templates de Alertmanager). Se montan en /etc/alertmanager/config/; el chart NO las
+  # pasa por el motor de Helm, así que las llaves {{ }} llegan tal cual. Horas en UTC (la imagen de Alertmanager
+  # no trae la base de zonas horarias).
+  templateFiles:
+    charmeetchic-correo.tmpl: |-
+      {{ define "charmeetchic.email.estado" }}{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}{{ end }}
+
+      {{ define "charmeetchic.email.subject" -}}
+      [{{ template "charmeetchic.email.estado" . }}] {{ .CommonLabels.alertname }} - severidad {{ .CommonLabels.severity }}
+      {{- if gt (len .Alerts.Firing) 1 }} ({{ len .Alerts.Firing }} pods){{ end }} - Charme et Chic API
+      {{- end }}
+
+      {{ define "charmeetchic.email.text" -}}
+      {{ if eq .Status "firing" }}Se DISPARÓ una alerta de la API de Charme et Chic.{{ else }}La alerta se RESOLVIÓ.{{ end }}
+      Alerta: {{ .CommonLabels.alertname }} (severidad {{ .CommonLabels.severity }})
+      {{ range .Alerts }}
+      ------------------------------------------------------------
+      [{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}] {{ .Annotations.summary }}
+      Descripción: {{ .Annotations.description }}
+      Namespace:   {{ or .Labels.namespace "-" }}
+      Pod:         {{ or .Labels.pod "-" }}
+      Inicio:      {{ .StartsAt.UTC.Format "2006-01-02 15:04:05" }} UTC
+      {{- if eq .Status "resolved" }}
+      Fin:         {{ .EndsAt.UTC.Format "2006-01-02 15:04:05" }} UTC
+      {{- end }}
+      Runbook:     {{ or .Annotations.runbook_url "-" }}
+      {{ end }}
+      Alertmanager: {{ .ExternalURL }}
+      {{- end }}
+
+      {{ define "charmeetchic.email.html" -}}
+      <h2 style="color:{{ if eq .Status "firing" }}#b00020{{ else }}#1b7f3b{{ end }}">[{{ template "charmeetchic.email.estado" . }}] {{ .CommonLabels.alertname }}</h2>
+      <p>Severidad: <b>{{ .CommonLabels.severity }}</b> · API de Charme et Chic</p>
+      {{ range .Alerts }}
+      <table cellpadding="4" style="border-collapse:collapse;border:1px solid #ccc;margin-bottom:12px">
+        <tr><td><b>Estado</b></td><td>{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}</td></tr>
+        <tr><td><b>Resumen</b></td><td>{{ .Annotations.summary }}</td></tr>
+        <tr><td><b>Descripción</b></td><td>{{ .Annotations.description }}</td></tr>
+        <tr><td><b>Namespace</b></td><td>{{ or .Labels.namespace "-" }}</td></tr>
+        <tr><td><b>Pod</b></td><td>{{ or .Labels.pod "-" }}</td></tr>
+        <tr><td><b>Inicio</b></td><td>{{ .StartsAt.UTC.Format "2006-01-02 15:04:05" }} UTC</td></tr>
+        {{- if eq .Status "resolved" }}
+        <tr><td><b>Fin</b></td><td>{{ .EndsAt.UTC.Format "2006-01-02 15:04:05" }} UTC</td></tr>
+        {{- end }}
+        <tr><td><b>Runbook</b></td><td>{{ or .Annotations.runbook_url "-" }}</td></tr>
+      </table>
+      {{ end }}
+      <p style="color:#666">Enviado por Alertmanager ({{ .ExternalURL }}).</p>
+      {{- end }}
 
 grafana:
   # La contraseña de admin NO está aquí: viene del Secret grafana-admin, que el job deploy-aks genera en el

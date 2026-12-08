@@ -274,11 +274,20 @@ adicional en la misma rama (`fix(products): rechaza precios negativos en la bús
 |---|---|---|---|
 | Unitarias | Todo `*Test.java` que **no** termine en `IntegrationTest` (`service/*Test`, `filter/*Test`, `exception/*Test`, `HealthControllerTest`) | `maven-surefire-plugin`, fase `test` | Reglas de negocio de cada clase aislada con mocks (Mockito): stock, totales, estados de orden, validación de tokens, formato de errores. Rápidas, sin red. |
 | Integración | `*IntegrationTest.java` (`ApiIntegrationTest`, `FirebaseAuthIntegrationTest`) | `maven-failsafe-plugin`, fases `integration-test` y `verify` | La API completa por HTTP: contexto de Spring, seguridad, roles, H2, serialización JSON y códigos de estado. |
+| Unitarias en contenedor | Las mismas unitarias, dentro de la etapa `test` del `Dockerfile` | `docker build --target test` (job `docker-build`) | Que las pruebas pasen con el JDK, Maven y dependencias de la imagen de build, no solo en el runner. Si fallan, no se construye ni publica la imagen. |
+| Aceptación | `tests/acceptance/charmeetchic-acceptance.postman_collection.json` (Newman 6.2.3) | Job `deploy`, después del smoke test, contra la API desplegada en kind | El comportamiento visible para un cliente sin token de Firebase: salud y versión, catálogo con datos, búsqueda y filtros de precio, 404, 400 y los rechazos de seguridad (401 sin token o con token inválido, 401 en `/api/actuator/env`). Es el gate de producción: si falla, `deploy-aks` no corre. |
 
 ```bash
 mvn -B test     # solo unitarias (feedback rápido mientras se programa)
 mvn -B verify   # unitarias + integración + JAR + reporte y umbrales de cobertura
+docker build --target test -t charmeetchic-api:test .   # unitarias dentro del contenedor (como en el CI)
+# Aceptación contra una API levantada (p. ej. docker run -p 8080:8080 charmeetchic-api:local):
+tests/acceptance/run-acceptance.sh http://localhost:8080
 ```
+
+La suite de aceptación solo usa endpoints que no requieren token de Firebase, así corre igual en staging (JWT local)
+y en production (Firebase). Una prueba nueva de aceptación va en la colección de `tests/acceptance/` (no en
+`postman/charmeetchic-demo.postman_collection.json`, que es el guion de la demo y necesita un token real).
 
 `HealthControllerTest` levanta el contexto de Spring, pero por convención de nombre corre con las unitarias; es una
 sola prueba rápida.
@@ -293,7 +302,8 @@ sola prueba rápida.
 | Resumen de tests y cobertura | bash + awk sobre los reportes | Siempre se ejecuta: publica en el *Job Summary* los tests por tipo y la cobertura de líneas y ramas. |
 | Subir artefactos | `actions/upload-artifact` | Siempre se ejecuta: `reportes-tests` (surefire + failsafe), `reporte-cobertura` (HTML de JaCoCo) y el JAR. |
 
-Luego el job `docker-build` construye la imagen y verifica que el contenedor quede `healthy`, y en paralelo el job
+Luego el job `docker-build` vuelve a ejecutar las unitarias **dentro de un contenedor** (`docker build --target
+test`), construye la imagen final y verifica que el contenedor quede `healthy`, y en paralelo el job
 `k8s-validate` renderiza los manifiestos de `k8s/` con `kustomize build` y los valida con `kubeconform -strict`
 (ver [docs/kubernetes.md](docs/kubernetes.md)).
 
@@ -335,6 +345,17 @@ cambio que toque estos caminos debe traer su prueba:
 
 No se agregan pruebas triviales (getters, records, constructores) solo para subir el porcentaje.
 
+### Qué se ejecuta después del merge (entrega)
+
+| Job | Comprobación | Si falla |
+|---|---|---|
+| `publish-image` | Publica el mismo digest en GHCR, Docker Hub y ACR y verifica cada tag contra ese digest. | No se publica en ningún registro si faltan credenciales; si falla una copia, el job queda en rojo y no hay despliegue. |
+| `deploy` | Rollout en kind, smoke test y **pruebas de aceptación** (Newman). Reporte JUnit en el artefacto `reporte-aceptacion`. | `deploy-aks` no corre: la versión no llega a producción en AKS. |
+| `deploy-aks` | Imagen en ACR por digest, rollout, smoke test y target UP en Prometheus. | Diagnóstico en el log; el entorno conserva el ReplicaSet anterior hasta que el rollout nuevo esté listo. |
+
+Estos jobs no son checks requeridos (no corren en los PRs); su resultado se ve en *Actions*, en el Job Summary y en
+el historial de *Deployments*.
+
 ### Un check en rojo bloquea el merge
 
 `build-and-test`, `docker-build` y `compliance-audit` son checks requeridos en la protección de `main` y `develop`.
@@ -358,7 +379,23 @@ dependencia vulnerable puede no aparecer en el código, y un secreto expuesto no
 | **Trivy** (job `docker-build`) | La imagen Docker ya construida: paquetes de Alpine, el JRE y los JAR de la aplicación (Spring, Tomcat, Jackson...). | En cada ejecución del workflow, después de construir la imagen. |
 | **Secret scanning** (GitHub) | Credenciales en el repositorio (tokens, claves privadas, claves de Firebase/Google Cloud). Con *push protection* rechaza el push que contiene un secreto conocido. | En cada push, sobre todo el historial. |
 
-Los secretos del pipeline (`SONAR_TOKEN`) se guardan como *secrets* de Actions y de Dependabot, nunca en archivos.
+Los secretos del pipeline se guardan como *secrets* de Actions (y `SONAR_TOKEN` también de Dependabot), nunca en
+archivos. Lo que no es secreto va como *variable* de Actions:
+
+| Tipo | Nombre | Dónde |
+|---|---|---|
+| Secret | `SONAR_TOKEN` | Repositorio (y Dependabot) |
+| Secret | `DOCKERHUB_TOKEN` (access token de Docker Hub, no la contraseña) y `ACR_PASSWORD` (token o service principal con rol `AcrPush`) | Repositorio |
+| Secret | `KUBE_CONFIG_AKS`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_EMAIL_TO` | Environment `production` |
+| Variable | `DOCKERHUB_USERNAME`, `ACR_LOGIN_SERVER` (`<acr>.azurecr.io`), `ACR_USERNAME` | Repositorio (*Settings → Secrets and variables → Actions → Variables*) |
+
+Por qué los nombres son variables: un nombre de usuario o de registro no es secreto, y si se guarda como secret GitHub enmascara ese texto en todo el
+job y **descarta cualquier output que lo contenga** ("Skip output ... since it may contain secret"). Como el usuario
+de Docker Hub coincide con el dueño del repositorio, el output `image` de `publish-image`
+(`ghcr.io/dgomezpalacios/charmeetchic-api`) llegaba vacío a `deploy` y `docker pull` fallaba con *invalid reference
+format*.
+
+El clúster AKS descarga de ACR con su identidad administrada (`--attach-acr`), sin `imagePullSecrets`.
 Los PRs de Dependabot reciben el secret de Dependabot, así que también pasan por SonarCloud.
 
 ### Qué bloquea el merge y qué solo alerta
@@ -412,8 +449,9 @@ frenar todo el flujo por cada aviso nuevo.
 charmeetchic_api/
 ├── .github/
 │   ├── workflows/
-│   │   └── ci.yml                    Pipeline de CI/CD (tests, cobertura, SonarCloud, imagen + Trivy, manifiestos k8s,
-│   │                                 publicación en GHCR y despliegue automático en staging/production)
+│   │   └── ci.yml                    Pipeline de CI/CD (tests, cobertura, SonarCloud, tests en contenedor, imagen + Trivy,
+│   │                                 manifiestos k8s, publicación en GHCR/Docker Hub/ACR, despliegue en staging/production
+│   │                                 con pruebas de aceptación y despliegue en AKS)
 │   ├── dependabot.yml                Actualizaciones automáticas de dependencias (Maven, Docker, Actions, npm)
 │   └── pull_request_template.md      Plantilla obligatoria de PR
 ├── docs/
@@ -429,6 +467,7 @@ charmeetchic_api/
 ├── k8s/                              Manifiestos de Kubernetes (Kustomize)
 │   ├── kind-config.yaml              Clúster kind: 1 control-plane + 2 workers (Kubernetes 1.35.8); local y job deploy
 │   ├── ci/smoke-test-pod.yaml        Pod con curl del smoke test del job deploy (/api/health y /api/products)
+│   ├── demo/generador-carga-job.yaml Job de carga de la demo de alertas (scripts/demo/generar-carga.sh)
 │   ├── base/                         Recursos comunes: Namespace, ConfigMap, Deployment, Service, HPA y PDB de la API;
 │   │                                 StatefulSet, Service headless y NetworkPolicy de PostgreSQL; Secret de EJEMPLO
 │   ├── observability/                Stack de monitoreo para AKS: values de Helm (versiones fijas en versions.env),
@@ -439,6 +478,10 @@ charmeetchic_api/
 │       └── aks/                      AKS (1 nodo de 2 vCPU / 8 GB): prod ajustado, HPA 2-3; lo despliega deploy-aks
 ├── scripts/
 │   ├── ci/push-deploy-metrics.sh     Publica las métricas del despliegue en el Pushgateway (job deploy-aks, por port-forward)
+│   ├── ci/replicate-image.sh         Copia la imagen de GHCR a Docker Hub y ACR por digest, sin rebuild (job publish-image)
+│   ├── ci/alertmanager-smtp-values.sh Values temporal del correo de Alertmanager, desde secrets (job deploy-aks)
+│   ├── demo/                         Demo de alertas por correo en AKS: generar-carga.sh, simular-caida.sh y
+│   │                                 estado-alertas.sh (ver docs/observabilidad.md)
 │   └── firebase/                     Script Node.js de alta de administradores (addAdmin.js: claim ADMIN en
 │                                     Firebase). No lo usa la API ni entra en la imagen; Dependabot (npm) lo mantiene
 ├── src/
@@ -461,6 +504,8 @@ charmeetchic_api/
 │   │       └── data.sql              Datos iniciales del catálogo (idempotente, válido en H2 y PostgreSQL)
 │   └── test/
 │       └── java/com/charmeetchic/api/   Unitarias *Test (Mockito, surefire) e integración *IntegrationTest (MockMvc + H2, failsafe)
+├── tests/acceptance/                 Suite de aceptación con Newman (job deploy): colección, package.json + lock (Newman
+│                                     6.2.3), run-acceptance.sh y summary.js (Job Summary)
 ├── .trivyignore                      Riesgos aceptados de Trivy, con justificación y vencimiento
 ├── CONTRIBUTING.md
 ├── README.md

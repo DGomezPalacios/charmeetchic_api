@@ -288,9 +288,10 @@ jobs:
           mvn -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
           -Dsonar.qualitygate.wait=true
 
-  # Job docker-build: construye la imagen Docker, la escanea con Trivy y verifica que el contenedor arranque sano.
+  # Job docker-build: ejecuta las pruebas unitarias DENTRO de un contenedor (etapa "test" del Dockerfile), construye
+  # la imagen Docker, la escanea con Trivy y verifica que el contenedor arranque sano.
   # Solo corre si build-and-test terminó en verde. Esta imagen NO se publica: la publica publish-image (solo en
-  # push), una vez que este job, el escaneo de Trivy incluido, terminó en verde.
+  # push), una vez que este job (pruebas en contenedor y escaneo de Trivy incluidos) terminó en verde.
   docker-build:
     runs-on: ubuntu-latest
     needs: build-and-test
@@ -335,7 +336,26 @@ jobs:
             type=raw,value=${{ github.sha }}
             type=raw,value=ci
 
-      # Construye la imagen y la carga en el Docker del runner (load: true) sin publicarla (push: false).
+      # Pruebas unitarias dentro de un contenedor: construye SOLO la etapa "test" del Dockerfile (equivale a
+      # `docker build --target test .`), que corre `mvn -B test` sobre el mismo JDK, Maven y código de la etapa
+      # build. Si una prueba falla, este step falla, el job termina en rojo y publish-image (needs: docker-build)
+      # no corre: no se publica nada. No se carga ni publica ninguna imagen de esta etapa (sin push ni load: el
+      # resultado queda solo en el cache de BuildKit) y la imagen final no la incluye.
+      # Cache: lee el de la etapa build (scope por defecto, compartido con el step siguiente) y guarda el de la
+      # etapa test en su propio scope, para no pisar el cache de la imagen final. Una capa de test en cache solo
+      # existe si las pruebas pasaron con exactamente el mismo pom.xml y src/.
+      - name: Pruebas unitarias en contenedor (docker build --target test)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          push: false
+          cache-from: |
+            type=gha
+            type=gha,scope=test
+          cache-to: type=gha,mode=max,scope=test
+
+      # Construye la imagen final (sin --target: la última etapa del Dockerfile, que no depende de "test") y la carga en el Docker del runner (load: true) sin publicarla (push: false).
       # Las labels OCI permiten rastrear desde qué commit y repositorio se generó la imagen.
       - name: Construir imagen Docker
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -505,8 +525,8 @@ jobs:
       #  -strict: rechaza campos que no existen en el esquema (p. ej. "readinesProbe" mal escrito), que
       #           kubectl ignoraría en silencio.
       #  -summary: imprime el total de recursos válidos, inválidos y con error.
-      # También se validan el Secret de ejemplo y el pod del smoke test del job deploy, que no forman parte
-      # de ningún overlay.
+      # También se validan el Secret de ejemplo, el pod del smoke test del job deploy y el Job generador de carga
+      # de la demo de alertas (k8s/demo), que no forman parte de ningún overlay.
       # Los recursos de Prometheus Operator (ServiceMonitor, PrometheusRule de k8s/observability) son CRDs sin
       # esquema en el catálogo oficial: se validan contra el catálogo de CRDs de datreeio fijado a un COMMIT
       # (no a main), así un campo mal ubicado en un ServiceMonitor también se detecta antes del despliegue.
@@ -520,7 +540,7 @@ jobs:
             -schema-location default \
             -schema-location "$CRD_SCHEMAS" \
             rendered/dev.yaml rendered/prod.yaml rendered/aks.yaml rendered/observability.yaml \
-            k8s/base/postgres-secret.example.yaml k8s/ci/smoke-test-pod.yaml
+            k8s/base/postgres-secret.example.yaml k8s/ci/smoke-test-pod.yaml k8s/demo/generador-carga-job.yaml
 
   # Job compliance-audit: auditoría de cumplimiento automatizada con políticas OPA/Rego (conftest). Evalúa los
   # manifiestos RENDERIZADOS (overlays dev, prod y aks, k8s/observability, el pod del smoke test y los charts de
@@ -595,13 +615,22 @@ jobs:
             compliance-report/rendered/
           if-no-files-found: ignore
 
-  # Job publish-image: publica la imagen en GitHub Container Registry (ghcr.io) con trazabilidad completa.
+  # Job publish-image: publica la imagen, con trazabilidad completa, en TRES registros con el MISMO digest:
+  #   - GitHub Container Registry (ghcr.io): registro de origen; aquí se construye (una sola vez) y se atesta.
+  #   - Docker Hub (docker.io/<DOCKERHUB_USERNAME>/charmeetchic-api).
+  #   - Azure Container Registry (<ACR_LOGIN_SERVER>/charmeetchic-api): de aquí descarga la imagen el clúster AKS.
+  # Docker Hub y ACR reciben una COPIA del índice publicado en GHCR (scripts/ci/replicate-image.sh): sin rebuild,
+  # así el digest es idéntico en los tres y los tres tags (sha-<commit>, rama o versión) apuntan al mismo artefacto.
   # Solo en push (develop, main o un tag vX.Y.Z), NUNCA en pull_request: un PR no debe publicar artefactos, y un
   # PR desde un fork no tiene permiso de escritura en el registro. Por eso no es un check requerido de los PRs.
-  # Corre después de build-and-test y docker-build: solo se publica una imagen que pasó los tests, el escaneo de
-  # Trivy y la verificación del contenedor.
-  # Inmutabilidad: sha-<commit> se construye UNA sola vez. Un tag vX.Y.Z promueve ese mismo digest (sin rebuild) y
-  # un re-run reutiliza la imagen existente.
+  # Corre después de build-and-test y docker-build: solo se publica una imagen que pasó los tests (incluidas las
+  # pruebas unitarias dentro del contenedor), el escaneo de Trivy y la verificación del contenedor.
+  # Inmutabilidad: sha-<commit> se construye UNA sola vez. Un tag vX.Y.Z promueve ese mismo digest (sin rebuild) en
+  # los tres registros y un re-run reutiliza la imagen existente.
+  # Nombres (no son secretos): VARIABLES del repositorio DOCKERHUB_USERNAME, ACR_LOGIN_SERVER y ACR_USERNAME.
+  # Credenciales: SECRETS del repositorio DOCKERHUB_TOKEN (access token de Docker Hub con permiso Read & Write, no la
+  # contraseña de la cuenta) y ACR_PASSWORD (del token o service principal con rol AcrPush). Los secrets solo llegan
+  # como variables de entorno al login; nunca se escriben en archivos.
   publish-image:
     runs-on: ubuntu-latest
     needs: [build-and-test, docker-build]
@@ -630,11 +659,46 @@ jobs:
 
       # GHCR exige el nombre en minúsculas (el dueño del repositorio tiene mayúsculas). sha-<7 caracteres>
       # coincide con el tag que genera metadata-action (type=sha, format=short).
-      - name: Nombre de la imagen y tag inmutable
+      # Los nombres de Docker Hub y ACR salen de VARIABLES del repositorio (vars.*), no de secrets. Un nombre de
+      # usuario o de registro no es secreto, y si lo fuera GitHub enmascararía su valor en todo el job y DESCARTARÍA
+      # cualquier output que lo contenga ("may contain secret"): como el usuario de Docker Hub coincide con el dueño
+      # del repositorio, el output "image" (ghcr.io/<dueño>/charmeetchic-api) llegaba vacío al job deploy. Solo el
+      # token de Docker Hub y la contraseña de ACR son secrets.
+      # Si falta alguna variable o secret de los registros, el job falla ANTES de publicar en ninguno: o se publica en
+      # los tres o en ninguno.
+      - name: Nombres de las imágenes y tag inmutable
         id: vars
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          ACR_USERNAME: ${{ vars.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charmeetchic-api" >> "$GITHUB_OUTPUT"
-          echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          missing_vars=""
+          for v in DOCKERHUB_USERNAME ACR_LOGIN_SERVER ACR_USERNAME; do
+            [ -n "${!v}" ] || missing_vars="${missing_vars} ${v}"
+          done
+          missing_secrets=""
+          for s in DOCKERHUB_TOKEN ACR_PASSWORD; do
+            [ -n "${!s}" ] || missing_secrets="${missing_secrets} ${s}"
+          done
+          if [ -n "$missing_vars" ]; then
+            echo "::error title=Faltan variables de los registros::Faltan estas variables en Settings -> Secrets and variables -> Actions -> pestaña Variables:${missing_vars}. Ver docs/workflow.md, job publish-image."
+          fi
+          if [ -n "$missing_secrets" ]; then
+            echo "::error title=Faltan secrets de los registros::Faltan estos secrets en Settings -> Secrets and variables -> Actions -> pestaña Secrets:${missing_secrets}. Ver docs/workflow.md, job publish-image."
+          fi
+          if [ -n "${missing_vars}${missing_secrets}" ]; then
+            exit 1
+          fi
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charmeetchic-api"
+            echo "dockerhub_image=docker.io/${DOCKERHUB_USERNAME,,}/charmeetchic-api"
+            echo "acr_image=${ACR_LOGIN_SERVER,,}/charmeetchic-api"
+            echo "sha_tag=sha-${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Configurar Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -646,6 +710,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Docker Hub con un access token (revocable y con alcance limitado), no con la contraseña de la cuenta.
+      - name: Login en Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # ACR con un token de repositorio o un service principal con rol AcrPush (solo puede publicar imágenes).
+      - name: Login en Azure Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.ACR_LOGIN_SERVER }}
+          username: ${{ vars.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
 
       # El tag sha-<commit> es INMUTABLE: una vez publicado, nunca se reconstruye ni se sobrescribe (incidente
       # del tag v3.0.0, ver docs/observabilidad.md). Antes de construir se consulta si ya existe en GHCR:
@@ -776,39 +856,74 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+      # Tras un build, la lista de tags publicados en GHCR sale de metadata-action (en la promoción y en la
+      # reutilización ya la escribió su propio paso). La usan la replicación y el resumen.
+      - name: Registrar los tags publicados en GHCR
+        if: steps.build.outcome == 'success'
+        env:
+          BUILT_TAGS: ${{ steps.meta.outputs.tags }}
+        run: printf '%s\n' "$BUILT_TAGS" > "$RUNNER_TEMP/tags.txt"
+
+      # Copia el índice publicado en GHCR (por digest) a Docker Hub y ACR con los MISMOS tags: sha-<commit> y la rama
+      # (develop/main) en un push a rama; sha-<commit>, X.Y.Z y X.Y en un tag vX.Y.Z (promoción sin rebuild en los
+      # tres registros). Comprueba que cada tag de cada registro apunte exactamente al digest de GHCR y nunca
+      # sobrescribe un sha-<commit> que ya exista con otro contenido (ver scripts/ci/replicate-image.sh).
+      - name: Replicar la imagen en Docker Hub y ACR (mismo digest, sin rebuild)
+        env:
+          SOURCE: ${{ steps.vars.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
+          SHA_TAG: ${{ steps.vars.outputs.sha_tag }}
+          DOCKERHUB_IMAGE: ${{ steps.vars.outputs.dockerhub_image }}
+          ACR_IMAGE: ${{ steps.vars.outputs.acr_image }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::No hay digest de GHCR que replicar"
+            exit 1
+          fi
+          TAGS_FILE="$RUNNER_TEMP/tags.txt" scripts/ci/replicate-image.sh "$DOCKERHUB_IMAGE" "$ACR_IMAGE"
+
       - name: Publicar resumen de la imagen
         env:
           IMAGE: ${{ steps.vars.outputs.image }}
+          DOCKERHUB_IMAGE: ${{ steps.vars.outputs.dockerhub_image }}
+          ACR_IMAGE: ${{ steps.vars.outputs.acr_image }}
           SHA_TAG: ${{ steps.vars.outputs.sha_tag }}
           DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
-          BUILT_TAGS: ${{ steps.meta.outputs.tags }}
           BUILT: ${{ steps.build.outcome == 'success' }}
         run: |
           if [ "$BUILT" = "true" ]; then
-            MODE="Construida en esta ejecución (SBOM + provenance + atestación)"
-            TAGS="$BUILT_TAGS"
+            MODE="Construida en esta ejecución (SBOM + provenance + atestación) y copiada a Docker Hub y ACR"
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            MODE="Promovida sin rebuild: tag de versión sobre el digest de ${SHA_TAG}"
-            TAGS="$(cat "$RUNNER_TEMP/tags.txt" 2>/dev/null)"
+            MODE="Promovida sin rebuild en los tres registros: tag de versión sobre el digest de ${SHA_TAG}"
           else
             MODE="Reutilizada sin rebuild: ${SHA_TAG} ya existía en GHCR"
-            TAGS="$(cat "$RUNNER_TEMP/tags.txt" 2>/dev/null)"
           fi
+          # Nombres de tag sin el repositorio (develop, sha-abc1234, 1.2.3...): son los mismos en los tres registros.
+          TAGS="$(sed -e '/^$/d' -e 's#^.*/[^:]*:##' "$RUNNER_TEMP/tags.txt" 2>/dev/null | awk '!seen[$0]++')"
           {
-            echo "## Imagen publicada en GHCR"
+            echo "## Imagen publicada en tres registros (mismo digest)"
             echo
             echo "| Campo | Valor |"
             echo "|---|---|"
-            echo "| Imagen | \`${IMAGE}\` |"
-            echo "| Tag inmutable | \`${SHA_TAG}\` |"
             echo "| Digest | \`${DIGEST}\` |"
+            echo "| Tag inmutable | \`${SHA_TAG}\` |"
             echo "| Modo | ${MODE} |"
             echo "| Commit | [\`${GITHUB_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) |"
             echo "| Ref | \`${GITHUB_REF}\` |"
             echo
-            echo "**Tags:**"
+            echo "| Registro | Imagen (por digest) |"
+            echo "|---|---|"
+            echo "| GitHub Container Registry | \`${IMAGE}@${DIGEST}\` |"
+            echo "| Docker Hub | \`${DOCKERHUB_IMAGE}@${DIGEST}\` |"
+            echo "| Azure Container Registry | \`${ACR_IMAGE}@${DIGEST}\` |"
+            echo
+            echo "**Tags (los mismos en los tres registros):**"
             echo
             while read -r tag; do [ -n "$tag" ] && echo "- \`${tag}\`"; done <<< "$TAGS"
+            echo
+            echo "El digest es el identificador del artefacto y es idéntico en los tres registros (lo comprobó el paso de"
+            echo "replicación)."
             echo
             echo "Descargar por digest (inmutable): \`docker pull ${IMAGE}@${DIGEST}\`"
             echo
@@ -819,8 +934,9 @@ jobs:
   # Solo en push a develop (entorno "staging", overlay dev) o a main (entorno "production", overlay prod); no en
   # PRs ni en tags. Usa GitHub Environments: cada ejecución queda registrada como un deployment del repositorio
   # (pestaña Deployments) y el entorno puede exigir aprobación manual (Settings -> Environments).
-  # Despliega exactamente la imagen que publicó publish-image (descargada por digest, sha256:...) y solo
-  # después de que k8s-validate validó los manifiestos.
+  # Despliega exactamente la imagen que publicó publish-image (descargada de GHCR por digest, sha256:...) y solo
+  # después de que k8s-validate validó los manifiestos. Tras el smoke test corre la suite de ACEPTACIÓN (Newman)
+  # contra la API desplegada: es el gate de producción, porque deploy-aks depende de este job.
   deploy:
     runs-on: ubuntu-latest
     needs: [publish-image, k8s-validate]
@@ -892,11 +1008,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Defensa: si IMAGE o DIGEST llegan vacíos, docker pull fallaría con un "invalid reference format" poco claro.
+      # La causa más probable es que GitHub descartó el output de publish-image porque su valor coincide con un secret
+      # (log de publish-image: "Skip output 'image' since it may contain secret").
       - name: Descargar la imagen y cargarla en kind
         run: |
           set -euo pipefail
-          if [ -z "${DIGEST}" ]; then
-            echo "::error::publish-image no entregó el digest de la imagen"
+          if [ -z "${IMAGE}" ] || [ -z "${DIGEST}" ]; then
+            echo "::error title=publish-image no entregó la imagen::IMAGE='${IMAGE}' DIGEST='${DIGEST}'. Causa probable: GitHub descartó el output de publish-image porque su valor contiene el de un secret (busca 'Skip output' en el log de publish-image). Los nombres de usuario y de registro deben ser variables (vars), no secrets: ver docs/workflow.md."
             exit 1
           fi
           docker pull "${IMAGE}@${DIGEST}"
@@ -994,6 +1113,59 @@ jobs:
           echo "Estado del pod smoke-test: ${phase:-desconocido}"
           [ "$phase" = "Succeeded" ]
 
+      # ---------------- Pruebas de aceptación (gate de producción) ----------------
+      # Suite de Newman (tests/acceptance/) contra la API YA DESPLEGADA en el clúster: disponibilidad y versión,
+      # catálogo con datos, búsqueda y filtros de precio, 404, 400, 401 sin token en endpoints protegidos y 401 en
+      # /api/actuator/env. Solo endpoints que no necesitan un token de Firebase, así corre igual en staging y en
+      # production. Si falla una sola aserción, este job falla y deploy-aks (needs: deploy) NO despliega en AKS.
+      # Node con la action oficial (actions/setup-node); Newman 6.2.3 con `npm ci` desde package-lock.json (todo el
+      # árbol de dependencias fijado por integridad sha512, sin scripts de instalación).
+      - name: Configurar Node.js para Newman
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/acceptance/package-lock.json
+
+      - name: Instalar Newman (versión fija, npm ci)
+        working-directory: tests/acceptance
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node_modules/.bin/newman --version
+
+      # kubectl port-forward al Service de la API (puerto 80 -> 18080 del runner), en segundo plano y solo durante
+      # la suite. Espera a que /api/health responda por el túnel antes de empezar y lo cierra al terminar.
+      - name: Pruebas de aceptación (Newman) contra la API desplegada
+        run: |
+          set -uo pipefail
+          kubectl -n "$NAMESPACE" port-forward svc/charmeetchic-api 18080:80 > "$RUNNER_TEMP/port-forward.log" 2>&1 &
+          PF_PID=$!
+          for _ in $(seq 1 30); do
+            curl -fsS --max-time 3 http://localhost:18080/api/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          tests/acceptance/run-acceptance.sh http://localhost:18080 "$APP_VERSION"
+          rc=$?
+          kill "$PF_PID" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Pruebas de aceptación fallidas::La API desplegada en ${ENVIRONMENT} no pasó la suite de aceptación: no se despliega en AKS."
+            cat "$RUNNER_TEMP/port-forward.log" || true
+          fi
+          exit "$rc"
+
+      - name: Publicar resumen de las pruebas de aceptación
+        if: always()
+        run: node tests/acceptance/summary.js tests/acceptance/reports/acceptance.json >> "$GITHUB_STEP_SUMMARY"
+
+      # Reporte JUnit (lo leen herramientas de CI y de reportes) y JSON de Newman (detalle de cada request).
+      - name: Subir reporte de las pruebas de aceptación
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reporte-aceptacion
+          path: tests/acceptance/reports/
+          if-no-files-found: ignore
+
       # Diagnóstico si cualquier paso anterior falló: estado de los pods, describe, eventos y logs de la API.
       - name: Diagnóstico del despliegue (solo si falló)
         if: failure()
@@ -1047,21 +1219,23 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Job deploy-aks: despliegue REAL en Azure Kubernetes Service (entorno "production"), solo en push a main.
-  # Requisitos (todos en verde): la imagen publicada (publish-image), la auditoría de cumplimiento
-  # (compliance-audit), los manifiestos validados (k8s-validate) y el quality gate de SonarCloud (sonarcloud).
+  # Requisitos (todos en verde): la imagen publicada (publish-image), las PRUEBAS DE ACEPTACIÓN sobre el despliegue
+  # en kind (deploy), la auditoría de cumplimiento (compliance-audit), los manifiestos validados (k8s-validate) y
+  # el quality gate de SonarCloud (sonarcloud).
   # build-and-test va en needs solo para leer sus outputs (cobertura y tests); ya era requisito de los demás.
-  # Pasos: kubeconfig desde el secret KUBE_CONFIG_AKS -> stack de monitoreo con helm upgrade --install
-  # (idempotente) -> Secrets generados en el runner -> overlay aks con la imagen fijada por digest y anotaciones de
-  # trazabilidad -> rollout -> smoke test -> Prometheus lee la API -> métricas del despliegue al Pushgateway
-  # (por port-forward: no está expuesto a internet) -> Job Summary.
+  # Pasos: kubeconfig desde el secret KUBE_CONFIG_AKS -> la imagen existe en ACR con el digest publicado ->
+  # stack de monitoreo con helm upgrade --install (idempotente) -> Secrets generados en el runner -> overlay aks con
+  # la imagen de ACR fijada por digest y anotaciones de trazabilidad -> rollout -> smoke test -> Prometheus lee la
+  # API -> métricas del despliegue al Pushgateway (por port-forward: no está expuesto a internet) -> Job Summary.
   # Overlay aks y no prod: prod no cabe en el nodo de 2 vCPU / 8 GB junto al monitoreo (k8s/overlays/aks).
   deploy-aks:
     runs-on: ubuntu-latest
-    needs: [build-and-test, publish-image, compliance-audit, k8s-validate, sonarcloud]
+    needs: [build-and-test, publish-image, deploy, compliance-audit, k8s-validate, sonarcloud]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     timeout-minutes: 45
-    # Solo lee el código: la imagen es pública en ghcr.io (los nodos de AKS la descargan sin credenciales) y el
-    # acceso al clúster es el kubeconfig del secret, no el GITHUB_TOKEN.
+    # Solo lee el código. La imagen se descarga de Azure Container Registry: el clúster tiene el ACR adjuntado
+    # (az aks update --attach-acr), así que los nodos la descargan con la identidad administrada del kubelet (rol
+    # AcrPull), sin imagePullSecrets. El acceso al clúster es el kubeconfig del secret, no el GITHUB_TOKEN.
     permissions:
       contents: read
     environment:
@@ -1071,7 +1245,8 @@ jobs:
       ENVIRONMENT: production
       OVERLAY: aks
       NAMESPACE: charmeetchic
-      IMAGE: ${{ needs.publish-image.outputs.image }}
+      # IMAGE (el repositorio en ACR) lo fija el paso "Verificar la imagen en Azure Container Registry" a partir de la
+      # variable ACR_LOGIN_SERVER. El digest viene de publish-image y es el mismo en GHCR, Docker Hub y ACR.
       SHA_TAG: ${{ needs.publish-image.outputs.sha-tag }}
       DIGEST: ${{ needs.publish-image.outputs.digest }}
       COVERAGE_LINES: ${{ needs.build-and-test.outputs.coverage-lines }}
@@ -1087,6 +1262,26 @@ jobs:
     steps:
       - name: Checkout del código
         uses: actions/checkout@v4
+
+      # Correo de las alertas (Alertmanager -> SMTP de Gmail): los tres datos vienen de secrets del environment
+      # production y NUNCA del repositorio. Se comprueban al inicio, antes de tocar el clúster: si falta alguno, el
+      # job falla aquí con un mensaje que dice cuál cargar (sin mostrar ningún valor). Qué va en cada uno está en
+      # docs/observabilidad.md; el mensaje no lo repite para no escribir "NOMBRE = valor" junto a una contraseña.
+      - name: Verificar los secrets del correo de alertas
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+        run: |
+          missing=""
+          for s in SMTP_USERNAME SMTP_PASSWORD ALERT_EMAIL_TO; do
+            [ -n "${!s}" ] || missing="${missing} ${s}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=Faltan secrets del correo de alertas::Faltan estos secrets en Settings -> Environments -> production:${missing}. Ver docs/observabilidad.md, sección Demo de alertas por correo."
+            exit 1
+          fi
+          echo "Secrets del correo de alertas presentes."
 
       - name: Instalar kubectl, kustomize y helm (versión fija + checksum)
         run: |
@@ -1126,10 +1321,49 @@ jobs:
           APP_VERSION=$(python3 -c "import xml.etree.ElementTree as ET; ns={'m': 'http://maven.apache.org/POM/4.0.0'}; print(ET.parse('pom.xml').getroot().find('m:version', ns).text)")
           echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
 
+      # Antes de tocar el clúster se comprueba que ACR tenga EXACTAMENTE el digest publicado (lo copió publish-image).
+      # Si no está, el job falla aquí con un mensaje claro, en vez de dejar los pods en ImagePullBackOff hasta el
+      # timeout del rollout. El login usa las credenciales de ACR solo en este runner: los nodos de AKS NO las usan
+      # (descargan con la identidad administrada del clúster gracias a --attach-acr).
+      - name: Login en Azure Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.ACR_LOGIN_SERVER }}
+          username: ${{ vars.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Verificar la imagen en Azure Container Registry
+        env:
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::publish-image no entregó el digest de la imagen"
+            exit 1
+          fi
+          IMAGE="${ACR_LOGIN_SERVER,,}/charmeetchic-api"
+          got=$(docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{.Manifest.Digest}}')
+          if [ "$got" != "$DIGEST" ]; then
+            echo "::error::ACR devolvió ${got} para ${DIGEST}"
+            exit 1
+          fi
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          echo "La imagen ${DIGEST} está en ACR: se despliega desde ahí."
+
       # Stack de observabilidad con versiones fijas (k8s/observability/versions.env). helm upgrade --install es
       # idempotente: la primera vez instala, después solo aplica lo que cambió (o nada). La contraseña de Grafana
       # se genera en el runner SOLO si el Secret no existe (no se rota en cada despliegue) y no se imprime.
+      # Correo de Alertmanager (secrets del environment production, nada en el repositorio ni en el log):
+      #  - Secret alertmanager-smtp (contraseña, usuario y destinatario) creado o ACTUALIZADO en cada despliegue con
+      #    create --dry-run=client | apply: rotar SMTP_PASSWORD en GitHub basta para que Alertmanager use la nueva.
+      #    Alertmanager lo monta (alertmanagerSpec.secrets) y lee la contraseña con smtp_auth_password_file.
+      #  - Usuario SMTP, remitente y destinatario: values temporal en JSON (scripts/ci/alertmanager-smtp-values.sh),
+      #    permisos 600 en RUNNER_TEMP, segundo -f del helm upgrade de kps y borrado al salir del paso (trap).
       - name: Instalar o actualizar el stack de monitoreo (Helm)
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
         run: |
           set -euo pipefail
           . k8s/observability/versions.env
@@ -1141,10 +1375,21 @@ jobs:
               --from-literal=admin-user=admin --from-literal=admin-password="${GRAFANA_PASSWORD}"
             echo "Secret grafana-admin creado (contraseña aleatoria, no se muestra)."
           fi
+          kubectl -n monitoring create secret generic alertmanager-smtp \
+            --from-literal=smtp-username="${SMTP_USERNAME}" \
+            --from-literal=smtp-password="${SMTP_PASSWORD}" \
+            --from-literal=alert-email-to="${ALERT_EMAIL_TO}" \
+            --dry-run=client -o yaml \
+            | kubectl label --local -f - app.kubernetes.io/part-of=charmeetchic-observability --dry-run=client -o yaml \
+            | kubectl apply -f -
+          SMTP_VALUES="$RUNNER_TEMP/alertmanager-smtp-values.json"
+          trap 'rm -f "$SMTP_VALUES"' EXIT
+          scripts/ci/alertmanager-smtp-values.sh "$SMTP_VALUES"
           PROM_REPO=https://prometheus-community.github.io/helm-charts
           GRAFANA_REPO=https://grafana.github.io/helm-charts
           helm upgrade --install kps kube-prometheus-stack --repo "$PROM_REPO" --version "$KPS_CHART_VERSION" \
-            -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml --wait --timeout 15m
+            -n monitoring -f k8s/observability/kube-prometheus-stack-values.yaml -f "$SMTP_VALUES" --wait --timeout 15m
+          rm -f "$SMTP_VALUES"
           helm upgrade --install loki loki --repo "$GRAFANA_REPO" --version "$LOKI_CHART_VERSION" \
             -n monitoring -f k8s/observability/loki-values.yaml --wait --timeout 10m
           helm upgrade --install alloy alloy --repo "$GRAFANA_REPO" --version "$ALLOY_CHART_VERSION" \
@@ -1170,8 +1415,10 @@ jobs:
             echo "Secret postgres-credentials ya existe: se conserva."
           fi
 
-      # Imagen POR DIGEST (${IMAGE}@${DIGEST}): los nodos de AKS descargan exactamente el artefacto publicado,
-      # aunque un tag se mueva o se sobrescriba en GHCR. Más el patch de trazabilidad, solo dentro del runner.
+      # Imagen de ACR POR DIGEST (${IMAGE}@${DIGEST}): los nodos de AKS descargan exactamente el artefacto publicado
+      # (el mismo digest que se probó en kind desde GHCR), aunque un tag se mueva o se sobrescriba. Sin
+      # imagePullSecrets: el kubelet se autentica en ACR con la identidad administrada del clúster (--attach-acr).
+      # Más el patch de trazabilidad, solo dentro del runner.
       - name: Fijar imagen y trazabilidad con kustomize
         working-directory: k8s/overlays/${{ env.OVERLAY }}
         run: |
@@ -1287,7 +1534,8 @@ jobs:
             echo "|---|---|"
             echo "| Entorno | \`${ENVIRONMENT}\` (overlay \`k8s/overlays/${OVERLAY}\`, Azure Kubernetes Service) |"
             echo "| Commit | [\`${GITHUB_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) |"
-            echo "| Imagen | \`${IMAGE}@${DIGEST}\` (commit \`${SHA_TAG}\`) |"
+            echo "| Imagen (Azure Container Registry) | \`${IMAGE:-?}@${DIGEST}\` (commit \`${SHA_TAG}\`) |"
+            echo "| Gate previo | Pruebas de aceptación (Newman) aprobadas en el job \`deploy\` |"
             echo "| Versión de la aplicación | \`${APP_VERSION:-?}\` |"
             echo "| Duración del despliegue | ${DEPLOY_DURATION:-?} s (apply → rollout → smoke test) |"
             echo "| Cobertura de líneas / ramas | ${COVERAGE_LINES:-?} % / ${COVERAGE_BRANCHES:-?} % |"

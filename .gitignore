@@ -78,3 +78,6 @@ serviceAccountKey*.json
 # Sin "/" inicial: también aplican dentro de scripts/firebase/ (node_modules y la clave junto al script).
 node_modules/
 *-admin-key.json
+
+# Reportes de la suite de aceptación (tests/acceptance/run-acceptance.sh)
+tests/acceptance/reports/
