@@ -6,7 +6,14 @@
 #
 # Solo se copian pom.xml y src/: secretos (.env, claves de Firebase), node_modules y demás
 # archivos locales nunca entran a la imagen (ver .dockerignore).
-# Los tests no corren aquí: los ejecuta `mvn -B verify` en el job build-and-test del CI.
+# Pruebas unitarias DENTRO de un contenedor (etapa "test", opcional):
+#
+#   docker build --target test -t charmeetchic-api:test .
+#
+# El job docker-build del CI construye esa etapa antes que la imagen final: si una prueba falla, el build falla
+# y no se publica nada. La imagen final (sin --target) NO depende de la etapa test: BuildKit no la ejecuta y
+# ni las clases de prueba ni sus dependencias (JUnit, Mockito...) llegan a la imagen de ejecución.
+# Las pruebas de integración y la cobertura siguen en el job build-and-test (`mvn -B verify`).
 # La misma imagen sirve al CI (job docker: build + escaneo + smoke test) y a docker-compose.prod.yml /
 # Codespaces (build: context: .), que solo sobrescriben JAVA_OPTS para repartir la memoria de la VM.
 # -----------------------------------------------------------------------------
@@ -34,6 +41,17 @@ RUN mvn -B -q package -DskipTests \
 # --layers: una carpeta por capa. --launcher: deja el contenido con la estructura que espera JarLauncher
 # (BOOT-INF/, META-INF/, org/springframework/boot/loader/), igual que hacía layertools.
 RUN java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted
+
+# ---------- Etapa opcional: pruebas unitarias en contenedor (docker build --target test) ----------
+# Parte de la etapa build: mismo JDK, mismo Maven, mismas dependencias y el mismo código ya compilado (src/
+# incluye src/test). `mvn test` ejecuta solo las pruebas unitarias (surefire); las dependencias de test que
+# go-offline no trajo (proveedor de JUnit de surefire) se descargan aquí. Si una prueba falla, `RUN` termina
+# con código distinto de 0 y el build se detiene. Un resultado en cache solo existe si las pruebas pasaron
+# con exactamente el mismo pom.xml y src/ (una capa fallida nunca se guarda).
+# La etapa final no copia nada de aquí, así que esta etapa no forma parte de la imagen publicada.
+FROM build AS test
+RUN mvn -B test \
+    && echo "Pruebas unitarias OK dentro del contenedor ($(ls target/surefire-reports/TEST-*.xml | wc -l) clases de prueba)"
 
 # ---------- Etapa 2: ejecución (solo JRE, imagen liviana) ----------
 # Variante alpine: JRE 17 sobre Alpine (musl). La app es Java puro (Spring Web, JPA, H2 en

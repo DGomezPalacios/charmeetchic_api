@@ -1,0 +1,10 @@
+{
+  "name": "charmeetchic-api-acceptance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pruebas de aceptaci\u00c3\u00b3n de charmeetchic-api con Newman (ver tests/acceptance/README.md)",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "newman": "6.2.3"
+  }
+}

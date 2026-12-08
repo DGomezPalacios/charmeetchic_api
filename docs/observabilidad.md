@@ -23,7 +23,10 @@ flowchart LR
         DEV["Push a main<br/>(merge de release)"] --> CI["Pipeline ci.yml<br/>build-and-test · sonarcloud · docker-build (Trivy)<br/>k8s-validate · compliance-audit (conftest)"]
         CI --> PI["publish-image"]
         PI --> GHCR[("GHCR<br/>ghcr.io/dgomezpalacios/charmeetchic-api<br/>tag sha-commit · SBOM · provenance")]
-        CI --> DA["deploy-aks<br/>(environment production)"]
+        PI --> DH[("Docker Hub<br/>mismo digest")]
+        PI --> ACR[("Azure Container Registry<br/>mismo digest")]
+        CI --> DE["deploy (kind)<br/>smoke test + aceptación (Newman)"]
+        DE --> DA["deploy-aks<br/>(environment production)"]
         PI --> DA
     end
 
@@ -45,7 +48,7 @@ flowchart LR
     end
 
     DA -->|"kubectl apply -k overlays/aks<br/>imagen sha-commit"| API
-    GHCR -->|"pull (imagen pública)"| API
+    ACR -->|"pull por digest<br/>(identidad administrada, --attach-acr)"| API
     DA -->|"helm upgrade --install"| NSMON
     DA -->|"port-forward desde el runner<br/>duración · cobertura · tests · commit"| PGW
 
@@ -96,7 +99,7 @@ kubeconform v0.8.0.
 El overlay `prod` reserva **2 vCPU de requests** (3 réplicas × 500m + PostgreSQL 500m), es decir, el nodo completo.
 En un nodo de 2 vCPU, AKS deja ~1,9 vCPU asignables y sus propios pods de sistema ya reservan una parte importante, a
 lo que se suma el monitoreo. Con `prod`, los pods de la API quedarían en `Pending`. El overlay `aks` hereda la misma
-base (imagen de GHCR, seguridad, probes, `JWT_MODE=firebase`) y solo ajusta capacidad:
+base (misma imagen, seguridad, probes, `JWT_MODE=firebase`) y solo ajusta capacidad:
 
 | | `prod` | `aks` |
 |---|---|---|
@@ -243,7 +246,10 @@ un PR, bloquea el merge si es check requerido.
 | 11 | Smoke test en el clúster | `deploy` / `deploy-aks` (pod con curl contra el Service) | `/api/health` sin `UP`, versión distinta o `/api/products` ≠ 200 | El job falla; en AKS no se publican métricas de ese despliegue |
 | 12 | Prometheus lee la API | `deploy-aks` | Ningún target `up == 1` en 2 min | El job falla: el despliegue no es observable |
 | 13 | Inmutabilidad de la imagen | `publish-image` | Un tag `vX.Y.Z` sobre un commit sin `sha-<commit>` publicado, un error de GHCR distinto de *not found*, o un tag promovido que no queda en el digest de `sha-<commit>` | No se construye ni se sobrescribe nada; sin imagen, `deploy` y `deploy-aks` no corren |
-| 14 | Despliegue por digest | `deploy` / `deploy-aks` | `publish-image` no entregó el digest, o el YAML final de AKS no fija `imagen@sha256:…` | El job falla antes del `kubectl apply` |
+| 14 | Despliegue por digest | `deploy` / `deploy-aks` | `publish-image` no entregó el digest, ACR no tiene ese digest, o el YAML final de AKS no fija `imagen@sha256:…` | El job falla antes del `kubectl apply` |
+| 15 | Pruebas unitarias en contenedor | `docker-build` (`docker build --target test`) | Una prueba unitaria falla dentro de la etapa `test` del `Dockerfile` | `docker-build` falla: no se construye la imagen final ni se publica en ningún registro |
+| 16 | Publicación en tres registros | `publish-image` | Falta un secret de Docker Hub o ACR, falla una copia, o un tag no queda en el digest de GHCR | El job falla; `deploy` y `deploy-aks` no corren |
+| 17 | Pruebas de aceptación | `deploy` (Newman contra la API desplegada en kind) | Cualquier aserción de `tests/acceptance/` (salud y versión, catálogo, filtros, 404, 400, 401) | `deploy` falla y **`deploy-aks` no corre** (`needs: deploy`): la versión no llega a AKS |
 
 ### Incidente: el tag de versión sobrescribió `sha-<commit>` (v3.0.0)
 
@@ -272,8 +278,10 @@ resultado era un segundo build con el mismo nombre inmutable. Lo mismo habría p
   explícito habilita el build; cualquier otro error de GHCR detiene el job (ante la duda no se construye).
 - **El build normal no cambia:** SBOM, provenance `mode=max` y la atestación de GitHub. La imagen promovida conserva
   los tres, porque el SBOM y la provenance viven dentro del índice y la atestación va ligada al digest.
-- **Se despliega por digest.** `deploy-aks` fija la imagen como `ghcr.io/…@sha256:<digest>` con kustomize (los nodos
-  de AKS descargan exactamente ese contenido, aunque un tag se mueva). `deploy` descarga `imagen@digest`, la
+- **Se despliega por digest.** `deploy-aks` fija la imagen como `<acr>.azurecr.io/charmeetchic-api@sha256:<digest>`
+  con kustomize (desde la Evaluación Final Transversal la descarga desde ACR; antes era `ghcr.io/…@sha256:<digest>`):
+  los nodos de AKS descargan exactamente ese contenido, aunque un tag se mueva. El digest es el mismo en GHCR, Docker
+  Hub y ACR, porque `publish-image` copia el índice sin reconstruirlo (`scripts/ci/replicate-image.sh`). `deploy` descarga `imagen@digest`, la
   etiqueta **localmente** como `sha-<commit>` y la carga con `kind load` (kind necesita un nombre con tag). Ambos
   agregan el digest al `change-cause` y la anotación `charmeetchic.cl/image-digest` al Deployment y a los pods.
 
@@ -320,8 +328,17 @@ despliegue sale de un commit nuevo, ya con la promoción inmutable.
    base64 -w0 aks-config | gh secret set KUBE_CONFIG_AKS --env production
    ```
 
-3. **Imagen pública** en GHCR (*Package settings → Change visibility → Public*): los nodos de AKS la descargan sin
-   `imagePullSecret`.
+3. **Azure Container Registry adjuntado al clúster** (una vez): los nodos de AKS descargan la imagen con la identidad
+   administrada del kubelet (rol `AcrPull`), sin `imagePullSecret`. El pipeline publica en ACR con credenciales de
+   solo publicación (rol `AcrPush`) guardadas como secrets del repositorio:
+
+   ```bash
+   az acr create --resource-group rg-charmeetchic --name <acr> --sku Basic
+   az aks update --resource-group rg-charmeetchic --name aks-charmeetchic --attach-acr <acr>
+   # Secrets ACR_LOGIN_SERVER (<acr>.azurecr.io), ACR_USERNAME y ACR_PASSWORD: token o service principal con AcrPush
+   ```
+
+   Docker Hub usa `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN` (access token con permiso *Read & Write*).
 4. **Push a `main`** (merge de una release): `deploy-aks` instala o actualiza el stack, despliega la API y publica las
    métricas. Todo es idempotente: volver a correrlo no duplica nada y conserva las contraseñas ya generadas.
 
