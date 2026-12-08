@@ -205,9 +205,14 @@ Todos los jobs corren en `ubuntu-latest`. Configuración común:
   en un comentario; Dependabot las actualiza. Las oficiales de GitHub (`actions/*`, `github/*`) usan tag de versión.
   Las herramientas que se descargan (kustomize, kubeconform, kind, kubectl, conftest, helm) tienen versión fija y se verifican con
   su SHA-256 antes de usarse.
-- Ningún secreto se escribe en el repositorio: GHCR usa el `GITHUB_TOKEN` del workflow; Docker Hub y ACR, secrets del
-  repositorio (`DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, `ACR_LOGIN_SERVER`, `ACR_USERNAME`, `ACR_PASSWORD`) que solo
-  llegan al login; y las contraseñas del despliegue se generan en el runner.
+- Ningún secreto se escribe en el repositorio: GHCR usa el `GITHUB_TOKEN` del workflow; Docker Hub y ACR, los secrets
+  del repositorio `DOCKERHUB_TOKEN` y `ACR_PASSWORD`, que solo llegan al login; y las contraseñas del despliegue se
+  generan en el runner. Los **nombres** (`DOCKERHUB_USERNAME`, `ACR_LOGIN_SERVER`, `ACR_USERNAME`) son **variables**
+  del repositorio (`vars.*`), no secrets: un nombre de usuario o de registro no es secreto, y si se guarda como secret GitHub enmascara ese texto en todo el
+  job y **descarta cualquier output que lo contenga** ("Skip output ... since it may contain secret"). Como el usuario
+  de Docker Hub coincide con el dueño del repositorio, el output `image` de `publish-image`
+  (`ghcr.io/dgomezpalacios/charmeetchic-api`) llegaba vacío a `deploy` y `docker pull` fallaba con *invalid reference
+  format*.
 
 Job `build-and-test`:
 
@@ -276,11 +281,12 @@ Job `publish-image` (`needs: [build-and-test, docker-build]`; solo en push a `de
 
 1. **Nombres de las imágenes**: `ghcr.io/<dueño en minúsculas>/charmeetchic-api`,
    `docker.io/<DOCKERHUB_USERNAME>/charmeetchic-api`, `<ACR_LOGIN_SERVER>/charmeetchic-api` y el tag inmutable
-   `sha-<7 caracteres>`. Si falta alguno de los cinco secrets de Docker Hub o ACR, el job falla antes de publicar en
-   ningún registro (o se publica en los tres o en ninguno).
+   `sha-<7 caracteres>`. Los nombres salen de las variables `DOCKERHUB_USERNAME` y `ACR_LOGIN_SERVER`. Si falta
+   alguna de las tres variables o alguno de los dos secrets de Docker Hub y ACR, el job falla antes de publicar en
+   ningún registro (o se publica en los tres o en ninguno), con un mensaje que separa las variables de los secrets.
 2. **Login en GHCR, Docker Hub y ACR** (`docker/login-action`, fijada por SHA): GHCR con el `GITHUB_TOKEN`
    (`packages: write`); Docker Hub con un *access token* (no la contraseña) y ACR con un token o service principal con
-   rol `AcrPush`, desde los secrets.
+   rol `AcrPush`: usuario y servidor desde las variables, token y contraseña desde los secrets.
 3. **Buscar `sha-<commit>` en GHCR** (`docker buildx imagetools inspect`). `sha-<commit>` es inmutable: se
    construye una sola vez. Un error distinto de *not found* detiene el job.
 4. **Tag `vX.Y.Z` → promoción sin rebuild**: `docker buildx imagetools create` agrega `X.Y.Z` y `X.Y` (solo `X.Y.Z`
@@ -299,11 +305,11 @@ Job `publish-image` (`needs: [build-and-test, docker-build]`; solo en push a `de
    (`sha-<commit>` + rama, o `sha-<commit>` + `X.Y.Z` + `X.Y` en un tag de versión). Comprueba que cada tag de cada
    registro apunte exactamente al digest de GHCR y nunca sobrescribe un `sha-<commit>` que ya exista con otro digest.
 10. **Outputs del job**: `image` (GHCR), `sha-tag` y `digest` (el construido o el existente). `deploy` usa la imagen
-    de GHCR; `deploy-aks` usa el mismo digest desde ACR (el nombre de ACR viene de un secret y GitHub no lo deja pasar
-    como output).
+    de GHCR (y falla con un mensaje claro si `image` o `digest` llegan vacíos); `deploy-aks` usa el mismo digest
+    desde ACR, con el nombre del registro tomado de la variable `ACR_LOGIN_SERVER`.
 11. **Job Summary**: digest, tag inmutable, modo (construida, reutilizada o promovida), commit, una tabla con la imagen
     por digest en **GHCR, Docker Hub y ACR**, la lista de tags y los comandos para descargar por digest y verificar la
-    atestación. (Los nombres de Docker Hub y ACR pueden verse como `***` porque vienen de secrets.)
+    atestación, con los nombres completos de los tres registros.
 
 Job `deploy` (`needs: [publish-image, k8s-validate]`; solo en push a `develop` o `main`; GitHub Environment `staging`
 o `production`). Detalle en [kubernetes.md](kubernetes.md#despliegue-automático).

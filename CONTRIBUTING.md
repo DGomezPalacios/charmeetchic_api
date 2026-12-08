@@ -380,10 +380,22 @@ dependencia vulnerable puede no aparecer en el código, y un secreto expuesto no
 | **Secret scanning** (GitHub) | Credenciales en el repositorio (tokens, claves privadas, claves de Firebase/Google Cloud). Con *push protection* rechaza el push que contiene un secreto conocido. | En cada push, sobre todo el historial. |
 
 Los secretos del pipeline se guardan como *secrets* de Actions (y `SONAR_TOKEN` también de Dependabot), nunca en
-archivos: `SONAR_TOKEN`; `DOCKERHUB_USERNAME` y `DOCKERHUB_TOKEN` (access token de Docker Hub, no la contraseña);
-`ACR_LOGIN_SERVER`, `ACR_USERNAME` y `ACR_PASSWORD` (token o service principal con rol `AcrPush`); y
-`KUBE_CONFIG_AKS` en el environment `production`. El clúster AKS descarga de ACR con su identidad administrada
-(`--attach-acr`), sin `imagePullSecrets`.
+archivos. Lo que no es secreto va como *variable* de Actions:
+
+| Tipo | Nombre | Dónde |
+|---|---|---|
+| Secret | `SONAR_TOKEN` | Repositorio (y Dependabot) |
+| Secret | `DOCKERHUB_TOKEN` (access token de Docker Hub, no la contraseña) y `ACR_PASSWORD` (token o service principal con rol `AcrPush`) | Repositorio |
+| Secret | `KUBE_CONFIG_AKS`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_EMAIL_TO` | Environment `production` |
+| Variable | `DOCKERHUB_USERNAME`, `ACR_LOGIN_SERVER` (`<acr>.azurecr.io`), `ACR_USERNAME` | Repositorio (*Settings → Secrets and variables → Actions → Variables*) |
+
+Por qué los nombres son variables: un nombre de usuario o de registro no es secreto, y si se guarda como secret GitHub enmascara ese texto en todo el
+job y **descarta cualquier output que lo contenga** ("Skip output ... since it may contain secret"). Como el usuario
+de Docker Hub coincide con el dueño del repositorio, el output `image` de `publish-image`
+(`ghcr.io/dgomezpalacios/charmeetchic-api`) llegaba vacío a `deploy` y `docker pull` fallaba con *invalid reference
+format*.
+
+El clúster AKS descarga de ACR con su identidad administrada (`--attach-acr`), sin `imagePullSecrets`.
 Los PRs de Dependabot reciben el secret de Dependabot, así que también pasan por SonarCloud.
 
 ### Qué bloquea el merge y qué solo alerta
