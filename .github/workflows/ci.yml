@@ -1121,7 +1121,7 @@ jobs:
       # Node con la action oficial (actions/setup-node); Newman 6.2.3 con `npm ci` desde package-lock.json (todo el
       # árbol de dependencias fijado por integridad sha512, sin scripts de instalación).
       - name: Configurar Node.js para Newman
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
