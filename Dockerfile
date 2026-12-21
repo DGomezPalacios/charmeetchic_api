@@ -22,7 +22,7 @@
 # Imagen fijada por versión exacta (Maven 3.9.16 sobre Temurin JDK 17) y por digest: el tag puede
 # volver a publicarse con otro contenido, el digest no. Así dos builds del mismo commit usan exactamente la
 # misma imagen. Dependabot (ecosistema docker) propone las actualizaciones de tag y digest.
-FROM maven:3.9.16-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584 AS build
+FROM maven:3.10.2-eclipse-temurin-27@sha256:f290c21ed5f807f94c4d9cb4bfd7d73fa2be3b3905ee508130352935eea0e23f AS build
 WORKDIR /build
 
 # Cache de dependencias: primero solo el pom.xml. Mientras el pom no cambie, Docker reutiliza
